@@ -23,14 +23,16 @@ android {
         }
     }
 
+    val keystorePath = System.getenv("ENWAVE_KEYSTORE_PATH")
+    val keystoreFile = keystorePath?.let { File(it) }?.takeIf { it.exists() }
+
     signingConfigs {
         create("enwaveRelease") {
-            val ks = File("D:/enwave-data/enwave-debug.keystore")
-            if (ks.exists()) {
-                storeFile = ks
-                storePassword = "enwave123"
-                keyAlias = "enwave"
-                keyPassword = "enwave123"
+            if (keystoreFile != null) {
+                storeFile = keystoreFile
+                storePassword = System.getenv("ENWAVE_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ENWAVE_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("ENWAVE_KEY_PASSWORD") ?: ""
             }
         }
     }
@@ -43,8 +45,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            val ks = File("D:/enwave-data/enwave-debug.keystore")
-            if (ks.exists()) {
+            if (keystoreFile != null) {
                 signingConfig = signingConfigs.getByName("enwaveRelease")
             }
             proguardFiles(

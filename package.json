@@ -1,7 +1,15 @@
 {
   "name": "enwave",
   "version": "0.1.0",
+  "description": "EnWave cross-platform music player and local-network sync monorepo",
   "private": true,
+  "license": "Apache-2.0",
+  "author": "EdvanVPRoject",
+  "homepage": "https://github.com/EdvanVPRoject/enwave#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EdvanVPRoject/enwave.git"
+  },
   "workspaces": [
     "apps/ui",
     "apps/enwave-app"

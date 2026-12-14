@@ -2,6 +2,9 @@
 name = "enwave-app"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+authors = ["EdvanVPRoject"]
+repository = "https://github.com/EdvanVPRoject/enwave"
 
 [lib]
 name = "enwave_app_lib"
