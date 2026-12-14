@@ -308,4 +308,32 @@ class EnwaveCoreTests {
         assertFalse(ranked.any { it.id == "t_lowq" })
         assertEquals("t_liked_artist", ranked.first().id)
     }
+
+    @Test
+    fun downloadManagerBuildsSafeFileNamesAndAllowsNonLiveAudio() {
+        val audiusTrack = TrackItem(
+            id = "audius:abc123",
+            source = TrackSource.AUDIUS,
+            title = "Mangu: Live/Acoustic?",
+            artist = "Fourtwnty",
+            streamUrl = "https://discoveryprovider.audius.co/v1/tracks/abc123/stream?app_name=ENWave",
+            canDownload = false,
+            fileExt = "mp3"
+        )
+        assertTrue(com.enwave.music.data.OfflineDownloadManager.isTrackDownloadable(audiusTrack))
+        assertEquals(
+            "Fourtwnty - Mangu LiveAcoustic.mp3",
+            com.enwave.music.data.OfflineDownloadManager.buildSafeFileName(audiusTrack, "mp3")
+        )
+
+        val liveRadio = TrackItem(
+            id = "radio:1",
+            source = TrackSource.RADIO_FLAC,
+            title = "Jazz Radio",
+            artist = "Global",
+            streamUrl = "https://radio.example.com/stream",
+            isLive = true
+        )
+        assertFalse(com.enwave.music.data.OfflineDownloadManager.isTrackDownloadable(liveRadio))
+    }
 }

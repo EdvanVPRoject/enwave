@@ -479,8 +479,8 @@ fun TrackActionSheet(
                 ActionSheetItem(Icons.Rounded.DeleteOutline, "Hapus Unduhan Offline", tint = EnwaveColors.Rose) {
                     onDownloadOrDelete(); onDismiss()
                 }
-            } else if (track.canDownload || track.downloadUrl != null) {
-                ActionSheetItem(Icons.Rounded.Download, "Unduh untuk Offline", tint = EnwaveColors.Emerald) {
+            } else if (com.enwave.music.data.OfflineDownloadManager.isTrackDownloadable(track)) {
+                ActionSheetItem(Icons.Rounded.Download, "Unduh ke Download/ENWave", tint = EnwaveColors.Emerald) {
                     onDownloadOrDelete(); onDismiss()
                 }
             }

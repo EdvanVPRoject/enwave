@@ -469,12 +469,12 @@ class EnwaveViewModel : ViewModel() {
     }
 
     fun downloadTrack(track: TrackItem) {
-        if (!track.canDownload && track.downloadUrl == null) {
+        if (!com.enwave.music.data.OfflineDownloadManager.isTrackDownloadable(track)) {
             showToast("Lagu ini hanya tersedia untuk streaming")
             return
         }
         downloads.startDownload(track)
-        showToast("Mengunduh ${track.title}…")
+        showToast("Mengunduh ${track.title} ke Download/ENWave/…")
     }
 
     fun deleteOfflineTrack(trackId: String) {

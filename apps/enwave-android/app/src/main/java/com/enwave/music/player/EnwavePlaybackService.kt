@@ -418,11 +418,20 @@ class EnwavePlaybackService : Service() {
 
     private fun resolveTrackForPlayback(track: TrackItem): TrackItem {
         val offline = db.getOfflineTrack(track.id)
-        if (offline != null && File(offline.localFilePath).exists()) {
-            return offline.track.copy(
-                streamUrl = Uri.fromFile(File(offline.localFilePath)).toString(),
-                source = TrackSource.OFFLINE
-            )
+        if (offline != null) {
+            val resolvedUri = if (offline.localFilePath.startsWith("content://")) {
+                offline.localFilePath
+            } else if (File(offline.localFilePath).exists()) {
+                Uri.fromFile(File(offline.localFilePath)).toString()
+            } else {
+                null
+            }
+            if (resolvedUri != null) {
+                return offline.track.copy(
+                    streamUrl = resolvedUri,
+                    source = TrackSource.OFFLINE
+                )
+            }
         }
         return track
     }

@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.net.Uri
 import com.enwave.music.model.AppSettings
 import com.enwave.music.model.AudioQuality
 import com.enwave.music.model.EqSettings
@@ -18,6 +19,8 @@ import java.io.File
 import java.util.UUID
 
 class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+
+    private val appContext = context.applicationContext
 
     companion object {
         private const val DB_NAME = "enwave_native.db"
@@ -467,6 +470,19 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         writableDatabase.insertWithOnConflict("offline_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
+    private fun offlineMediaExists(path: String): Boolean {
+        if (path.isBlank()) return false
+        return if (path.startsWith("content://")) {
+            try {
+                appContext.contentResolver.openAssetFileDescriptor(Uri.parse(path), "r")?.use { true } ?: false
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            File(path).exists()
+        }
+    }
+
     @Synchronized
     fun listOfflineTracks(): List<OfflineTrackRecord> {
         val out = mutableListOf<OfflineTrackRecord>()
@@ -481,7 +497,7 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                 try {
                     val tr = TrackItem.fromJson(JSONObject(c.getString(0))) ?: continue
                     val path = c.getString(1)
-                    if (!File(path).exists()) continue
+                    if (!offlineMediaExists(path)) continue
                     out.add(
                         OfflineTrackRecord(
                             track = tr,
@@ -509,7 +525,7 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         ).use { c ->
             if (!c.moveToFirst()) return null
             val path = c.getString(1)
-            if (!File(path).exists()) return null
+            if (!offlineMediaExists(path)) return null
             val tr = TrackItem.fromJson(JSONObject(c.getString(0))) ?: return null
             return OfflineTrackRecord(
                 track = tr,
@@ -527,7 +543,13 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         val existing = getOfflineTrack(trackId)
         writableDatabase.delete("offline_tracks", "track_id = ?", arrayOf(trackId))
         existing?.let { rec ->
-            try { File(rec.localFilePath).delete() } catch (_: Throwable) {}
+            try {
+                if (rec.localFilePath.startsWith("content://")) {
+                    appContext.contentResolver.delete(Uri.parse(rec.localFilePath), null, null)
+                } else {
+                    File(rec.localFilePath).delete()
+                }
+            } catch (_: Throwable) {}
             rec.localArtworkPath?.let { p -> try { File(p).delete() } catch (_: Throwable) {} }
         }
     }

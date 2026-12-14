@@ -230,9 +230,9 @@ fun NowPlayingScreen(
                                 tint = EnwaveColors.Emerald,
                                 modifier = Modifier.padding(horizontal = 6.dp).size(19.dp)
                             )
-                        } else if (track.canDownload || track.downloadUrl != null) {
+                        } else if (com.enwave.music.data.OfflineDownloadManager.isTrackDownloadable(track)) {
                             IconButton(onClick = { onDownloadTrack(track) }, modifier = Modifier.size(34.dp)) {
-                                Icon(Icons.Rounded.Download, contentDescription = "Unduh", tint = EnwaveColors.TextSecondary, modifier = Modifier.size(20.dp))
+                                Icon(Icons.Rounded.Download, contentDescription = "Unduh ke Download/ENWave", tint = EnwaveColors.TextSecondary, modifier = Modifier.size(20.dp))
                             }
                         }
                         IconButton(onClick = { onOpenPlaylistPicker(track) }, modifier = Modifier.size(34.dp)) {
