@@ -1,0 +1,13 @@
+{
+  "name": "enwave-app",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "tauri": "tauri",
+    "dev:desktop": "tauri dev",
+    "build:desktop": "tauri build",
+    "android:init": "tauri android init",
+    "dev:android": "tauri android dev",
+    "build:android": "tauri android build"
+  }
+}

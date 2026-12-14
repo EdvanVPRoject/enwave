@@ -1,0 +1,21 @@
+{
+  "name": "enwave",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/ui",
+    "apps/enwave-app"
+  ],
+  "scripts": {
+    "dev:server": "cargo run -p enwave-sync",
+    "dev:ui": "npm --workspace=apps/ui run dev",
+    "build:ui": "npm --workspace=apps/ui run build",
+    "test:ui": "npm --workspace=apps/ui test",
+    "test:rust": "cargo test --workspace",
+    "dev:desktop": "npm --workspace=apps/enwave-app run dev:desktop",
+    "build:desktop": "npm --workspace=apps/enwave-app run build:desktop",
+    "android:init": "npm --workspace=apps/enwave-app run android:init",
+    "dev:android": "npm --workspace=apps/enwave-app run dev:android",
+    "build:android": "npm --workspace=apps/enwave-app run build:android"
+  }
+}

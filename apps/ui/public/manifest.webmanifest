@@ -1,0 +1,17 @@
+{
+  "name": "ENWave HD Music",
+  "short_name": "ENWave",
+  "description": "Synced Hi-Fi Online Music Search, Offline HD Downloads & Multi-Device Player",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#090d16",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
