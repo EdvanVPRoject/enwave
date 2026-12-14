@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "ENWaveAndroid"
 include(":app")
+include(":wear")

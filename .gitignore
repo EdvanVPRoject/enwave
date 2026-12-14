@@ -11,6 +11,7 @@ apps/enwave-android/.gradle/
 apps/enwave-android/.kotlin/
 apps/enwave-android/build/
 apps/enwave-android/app/build/
+apps/enwave-android/wear/build/
 apps/enwave-android/local.properties
 .idea/
 *.iml

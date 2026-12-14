@@ -412,6 +412,7 @@ class EnwaveViewModel : ViewModel() {
             val favs = db.listFavorites()
             _favorites.value = favs
             _favoriteIds.value = favs.map { it.id }.toSet()
+            app.wearSync.pushFullSyncNow()
             showToast(if (added) "Ditambahkan ke Lagu Disukai" else "Dihapus dari Lagu Disukai")
         }
     }

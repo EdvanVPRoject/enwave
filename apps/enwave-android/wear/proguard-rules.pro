@@ -1,0 +1,2 @@
+-keep class com.enwave.music.wear.** { *; }
+-dontwarn com.google.android.gms.**

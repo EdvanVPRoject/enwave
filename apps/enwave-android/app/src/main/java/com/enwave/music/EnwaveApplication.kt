@@ -5,6 +5,7 @@ import com.enwave.music.data.DesktopSyncClient
 import com.enwave.music.data.EnwaveDatabase
 import com.enwave.music.data.MusicApiRepository
 import com.enwave.music.data.OfflineDownloadManager
+import com.enwave.music.data.WearSyncBridge
 import com.enwave.music.player.PlaybackController
 
 class EnwaveApplication : Application() {
@@ -18,6 +19,8 @@ class EnwaveApplication : Application() {
     lateinit var desktopSync: DesktopSyncClient
         private set
     lateinit var playbackController: PlaybackController
+        private set
+    lateinit var wearSync: WearSyncBridge
         private set
 
     override fun onCreate() {
@@ -35,6 +38,7 @@ class EnwaveApplication : Application() {
         }
 
         playbackController = PlaybackController(this)
+        wearSync = WearSyncBridge(this, database)
     }
 
     companion object {

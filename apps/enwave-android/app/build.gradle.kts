@@ -15,8 +15,8 @@ android {
         applicationId = "com.enwave.music"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "4.2.1"
+        versionCode = 12
+        versionName = "4.3.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -106,6 +106,10 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("io.coil-kt:coil-compose:2.7.0")
+
+    // Wear OS Bluetooth Data Layer sync (Xiaomi Watch 2 companion)
+    implementation("com.google.android.gms:play-services-wearable:18.2.0")
+    implementation("androidx.fragment:fragment-ktx:1.8.6")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

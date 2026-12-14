@@ -1154,32 +1154,32 @@ class EnwavePlaybackService : Service() {
             ((sleepEndElapsedMs - SystemClock.elapsedRealtime()) / 1000L).toInt().coerceAtLeast(0)
         } else 0
 
-        controller.publishState(
-            PlaybackState(
-                currentTrack = cur,
-                isPlaying = exoPlayer.isPlaying,
-                isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
-                positionMs = pos,
-                durationMs = dur,
-                queue = playlistTracks.toList(),
-                currentIndex = currentIndex,
-                historyStack = historyStack.toList(),
-                shuffleEnabled = shuffleEnabled,
-                repeatMode = repeatMode,
-                autoPlayEnabled = autoPlayEnabled,
-                isFetchingAutoPlay = isFetchingAutoPlay,
-                eqSettings = currentEq,
-                sleepTimerOption = sleepTimerOption,
-                sleepRemainingSec = sleepRemSec,
-                lyricLines = lyricLines,
-                plainLyrics = plainLyrics,
-                lyricsLoading = lyricsLoading,
-                lyricOffsetMs = lyricOffsetMs,
-                activeLyricIndex = activeLyricIndex,
-                activeWordIndex = activeWordIndex,
-                errorMessage = currentErrorMessage
-            )
+        val snap = PlaybackState(
+            currentTrack = cur,
+            isPlaying = exoPlayer.isPlaying,
+            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+            positionMs = pos,
+            durationMs = dur,
+            queue = playlistTracks.toList(),
+            currentIndex = currentIndex,
+            historyStack = historyStack.toList(),
+            shuffleEnabled = shuffleEnabled,
+            repeatMode = repeatMode,
+            autoPlayEnabled = autoPlayEnabled,
+            isFetchingAutoPlay = isFetchingAutoPlay,
+            eqSettings = currentEq,
+            sleepTimerOption = sleepTimerOption,
+            sleepRemainingSec = sleepRemSec,
+            lyricLines = lyricLines,
+            plainLyrics = plainLyrics,
+            lyricsLoading = lyricsLoading,
+            lyricOffsetMs = lyricOffsetMs,
+            activeLyricIndex = activeLyricIndex,
+            activeWordIndex = activeWordIndex,
+            errorMessage = currentErrorMessage
         )
+        controller.publishState(snap)
+        app.wearSync.onPlaybackStateChanged(snap)
     }
 
     private fun stopPlaybackAndService() {
