@@ -23,6 +23,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 class OfflineDownloadManager(
     private val context: Context,
@@ -86,20 +87,30 @@ class OfflineDownloadManager(
     private val _offlineRecords = MutableStateFlow<List<OfflineTrackRecord>>(emptyList())
     val offlineRecords: StateFlow<List<OfflineTrackRecord>> = _offlineRecords.asStateFlow()
 
+    private val offlineCache = ConcurrentHashMap<String, OfflineTrackRecord>()
+
     init {
-        refreshOfflineList()
+        scope.launch { refreshOfflineList() }
     }
 
     fun refreshOfflineList() {
-        _offlineRecords.value = db.listOfflineTracks()
+        val list = db.listOfflineTracks()
+        offlineCache.clear()
+        list.forEach { offlineCache[it.track.id] = it }
+        _offlineRecords.value = list
     }
 
-    fun isDownloaded(trackId: String): Boolean = db.getOfflineTrack(trackId) != null
+    fun getCachedOfflineTrack(trackId: String): OfflineTrackRecord? = offlineCache[trackId]
+
+    fun isDownloaded(trackId: String): Boolean = offlineCache.containsKey(trackId) || db.getOfflineTrack(trackId) != null
 
     fun deleteDownload(trackId: String) {
-        db.deleteOfflineTrack(trackId)
+        offlineCache.remove(trackId)
+        scope.launch {
+            db.deleteOfflineTrack(trackId)
+            refreshOfflineList()
+        }
         _downloads.update { it - trackId }
-        refreshOfflineList()
     }
 
     private data class DownloadTarget(

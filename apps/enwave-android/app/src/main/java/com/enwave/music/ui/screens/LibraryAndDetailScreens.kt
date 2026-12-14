@@ -276,7 +276,8 @@ private fun LibrarySummaryRow(
 fun CatalogDetailScreen(
     catalog: CatalogDetail?,
     loading: Boolean,
-    playbackState: PlaybackState,
+    currentTrackId: String?,
+    isPlaying: Boolean,
     favoriteIds: Set<String>,
     downloadedIds: Set<String>,
     downloadsMap: Map<String, DownloadProgress>,
@@ -383,8 +384,8 @@ fun CatalogDetailScreen(
                 val idx = tracks.indexOf(track)
                 TrackRow(
                     track = track,
-                    isCurrentTrack = playbackState.currentTrack?.id == track.id,
-                    isPlaying = playbackState.isPlaying,
+                    isCurrentTrack = currentTrackId == track.id,
+                    isPlaying = isPlaying,
                     isFavorite = track.id in favoriteIds,
                     isDownloaded = track.id in downloadedIds,
                     downloadProgress = downloadsMap[track.id],
@@ -403,7 +404,8 @@ fun SimpleTrackCollectionScreen(
     subtitle: String,
     emptyMessage: String,
     tracks: List<TrackItem>,
-    playbackState: PlaybackState,
+    currentTrackId: String?,
+    isPlaying: Boolean,
     favoriteIds: Set<String>,
     downloadedIds: Set<String>,
     downloadsMap: Map<String, DownloadProgress>,
@@ -471,8 +473,8 @@ fun SimpleTrackCollectionScreen(
                 val idx = tracks.indexOf(track)
                 TrackRow(
                     track = track,
-                    isCurrentTrack = playbackState.currentTrack?.id == track.id,
-                    isPlaying = playbackState.isPlaying,
+                    isCurrentTrack = currentTrackId == track.id,
+                    isPlaying = isPlaying,
                     isFavorite = track.id in favoriteIds,
                     isDownloaded = track.id in downloadedIds,
                     downloadProgress = downloadsMap[track.id],
@@ -489,7 +491,8 @@ fun SimpleTrackCollectionScreen(
 @Composable
 fun DownloadsDetailScreen(
     records: List<OfflineTrackRecord>,
-    playbackState: PlaybackState,
+    currentTrackId: String?,
+    isPlaying: Boolean,
     favoriteIds: Set<String>,
     downloadsMap: Map<String, DownloadProgress>,
     onBack: () -> Unit,
@@ -510,7 +513,8 @@ fun DownloadsDetailScreen(
         subtitle = "${records.size} lagu tersimpan · $totalMb",
         emptyMessage = "Belum ada lagu yang diunduh untuk diputar tanpa internet.",
         tracks = tracks,
-        playbackState = playbackState,
+        currentTrackId = currentTrackId,
+        isPlaying = isPlaying,
         favoriteIds = favoriteIds,
         downloadedIds = downloadedIds,
         downloadsMap = downloadsMap,
@@ -529,7 +533,8 @@ fun DownloadsDetailScreen(
 @Composable
 fun PlaylistDetailScreen(
     playlist: PlaylistDetail?,
-    playbackState: PlaybackState,
+    currentTrackId: String?,
+    isPlaying: Boolean,
     favoriteIds: Set<String>,
     downloadedIds: Set<String>,
     downloadsMap: Map<String, DownloadProgress>,
@@ -545,7 +550,8 @@ fun PlaylistDetailScreen(
         subtitle = "${pl?.tracks?.size ?: 0} lagu",
         emptyMessage = "Playlist ini masih kosong. Tambahkan lagu lewat menu titik tiga.",
         tracks = pl?.tracks.orEmpty(),
-        playbackState = playbackState,
+        currentTrackId = currentTrackId,
+        isPlaying = isPlaying,
         favoriteIds = favoriteIds,
         downloadedIds = downloadedIds,
         downloadsMap = downloadsMap,
@@ -566,7 +572,8 @@ fun PlaylistDetailScreen(
 @Composable
 fun HistoryDetailScreen(
     entries: List<PlayHistoryEntry>,
-    playbackState: PlaybackState,
+    currentTrackId: String?,
+    isPlaying: Boolean,
     favoriteIds: Set<String>,
     downloadedIds: Set<String>,
     downloadsMap: Map<String, DownloadProgress>,
@@ -581,7 +588,8 @@ fun HistoryDetailScreen(
         subtitle = "${entries.size} lagu di riwayat",
         emptyMessage = "Belum ada lagu yang diputar.",
         tracks = tracks,
-        playbackState = playbackState,
+        currentTrackId = currentTrackId,
+        isPlaying = isPlaying,
         favoriteIds = favoriteIds,
         downloadedIds = downloadedIds,
         downloadsMap = downloadsMap,

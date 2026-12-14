@@ -65,7 +65,8 @@ fun SearchScreen(
     results: List<TrackItem>,
     searching: Boolean,
     searchHistory: List<String>,
-    playbackState: PlaybackState,
+    currentTrackId: String?,
+    isPlaying: Boolean,
     favoriteIds: Set<String>,
     downloadedIds: Set<String>,
     downloadsMap: Map<String, DownloadProgress>,
@@ -354,8 +355,8 @@ fun SearchScreen(
                     val idx = filtered.indexOf(track)
                     TrackRow(
                         track = track,
-                        isCurrentTrack = playbackState.currentTrack?.id == track.id,
-                        isPlaying = playbackState.isPlaying,
+                        isCurrentTrack = currentTrackId == track.id,
+                        isPlaying = isPlaying,
                         isFavorite = track.id in favoriteIds,
                         isDownloaded = track.id in downloadedIds,
                         downloadProgress = downloadsMap[track.id],

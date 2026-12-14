@@ -120,6 +120,7 @@ class EnwavePlaybackService : Service() {
     private var sleepEndElapsedMs: Long = 0L
     private var waveFrame: Int = 0
     private var lastIslandPostElapsedMs: Long = 0L
+    private var lastNotifLyricIndex: Int = -2
     private var hasStartedForeground: Boolean = false
     private var retryCountForCurrentTrack: Int = 0
     private var currentErrorMessage: String? = null
@@ -160,7 +161,7 @@ class EnwavePlaybackService : Service() {
             val playing = exoPlayer.isPlaying
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             val hasLyrics = lyricLines.isNotEmpty()
-            val cadenceMs = if (hasLyrics) 300L else 800L
+            val cadenceMs = if (hasLyrics) 350L else 1000L
 
             if (hasLyrics) {
                 val (lineIdx, wordIdx) = LyricsParser.findActiveLyricAndWord(lyricLines, pos, lyricOffsetMs)
@@ -170,8 +171,11 @@ class EnwavePlaybackService : Service() {
 
             publishSnapshot()
 
-            if (playing && nowElapsed - lastIslandPostElapsedMs >= cadenceMs) {
+            // Throttle SystemUI notification updates to avoid Main Thread Binder IPC jank
+            val notifIntervalMs = if (hasLyrics && activeLyricIndex != lastNotifLyricIndex) 1200L else 2500L
+            if (playing && nowElapsed - lastIslandPostElapsedMs >= notifIntervalMs) {
                 lastIslandPostElapsedMs = nowElapsed
+                lastNotifLyricIndex = activeLyricIndex
                 waveFrame = (waveFrame + 1) % 4
                 postNotification(promoteForeground = false)
             }
@@ -417,21 +421,17 @@ class EnwavePlaybackService : Service() {
     // --- Core Playback Controls ---
 
     private fun resolveTrackForPlayback(track: TrackItem): TrackItem {
-        val offline = db.getOfflineTrack(track.id)
+        val offline = app.downloadManager.getCachedOfflineTrack(track.id)
         if (offline != null) {
             val resolvedUri = if (offline.localFilePath.startsWith("content://")) {
                 offline.localFilePath
-            } else if (File(offline.localFilePath).exists()) {
-                Uri.fromFile(File(offline.localFilePath)).toString()
             } else {
-                null
+                Uri.fromFile(File(offline.localFilePath)).toString()
             }
-            if (resolvedUri != null) {
-                return offline.track.copy(
-                    streamUrl = resolvedUri,
-                    source = TrackSource.OFFLINE
-                )
-            }
+            return offline.track.copy(
+                streamUrl = resolvedUri,
+                source = TrackSource.OFFLINE
+            )
         }
         return track
     }
@@ -663,8 +663,10 @@ class EnwavePlaybackService : Service() {
 
     fun setAutoPlayEnabled(enabled: Boolean) {
         autoPlayEnabled = enabled
-        val s = db.loadSettings()
-        db.saveSettings(s.copy(autoPlayEnabled = enabled))
+        serviceScope.launch(Dispatchers.IO) {
+            val s = db.loadSettings()
+            db.saveSettings(s.copy(autoPlayEnabled = enabled))
+        }
         if (enabled) {
             maybePrefetchAutoPlay()
         }
@@ -674,7 +676,9 @@ class EnwavePlaybackService : Service() {
     fun adjustLyricOffset(deltaMs: Long) {
         val cur = playlistTracks.getOrNull(currentIndex) ?: return
         lyricOffsetMs = (lyricOffsetMs + deltaMs).coerceIn(-15_000L, 15_000L)
-        db.setLyricOffsetMs(cur.id, lyricOffsetMs)
+        val tid = cur.id
+        val offset = lyricOffsetMs
+        serviceScope.launch(Dispatchers.IO) { db.setLyricOffsetMs(tid, offset) }
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val (lIdx, wIdx) = LyricsParser.findActiveLyricAndWord(lyricLines, pos, lyricOffsetMs)
         activeLyricIndex = lIdx
@@ -686,7 +690,8 @@ class EnwavePlaybackService : Service() {
     fun resetLyricOffset() {
         val cur = playlistTracks.getOrNull(currentIndex) ?: return
         lyricOffsetMs = 0L
-        db.setLyricOffsetMs(cur.id, 0L)
+        val tid = cur.id
+        serviceScope.launch(Dispatchers.IO) { db.setLyricOffsetMs(tid, 0L) }
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val (lIdx, wIdx) = LyricsParser.findActiveLyricAndWord(lyricLines, pos, lyricOffsetMs)
         activeLyricIndex = lIdx
@@ -711,7 +716,7 @@ class EnwavePlaybackService : Service() {
 
     fun applyEqSettings(eq: EqSettings) {
         currentEq = eq
-        db.saveEqSettings(eq)
+        serviceScope.launch(Dispatchers.IO) { db.saveEqSettings(eq) }
         applyEqBandsToHardware(eq.bandsDb)
         app.desktopSync.sendEq(eq)
         publishSnapshot()
@@ -811,11 +816,21 @@ class EnwavePlaybackService : Service() {
             plainLyrics = null
             activeLyricIndex = -1
             activeWordIndex = -1
-            lyricOffsetMs = db.getLyricOffsetMs(track.id)
+            lastNotifLyricIndex = -2
+            lyricOffsetMs = 0L
 
-            // Record play history on IO
+            // Record play history & load lyric offset on IO (never block Main Thread!)
+            val tid = track.id
             serviceScope.launch(Dispatchers.IO) {
                 db.recordPlayHistory(track)
+                val savedOffset = db.getLyricOffsetMs(tid)
+                if (savedOffset != 0L) {
+                    postToMain {
+                        if (activeTrackId == tid) {
+                            lyricOffsetMs = savedOffset
+                        }
+                    }
+                }
             }
             app.desktopSync.sendPlayTrack(track)
 

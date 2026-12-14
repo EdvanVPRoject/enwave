@@ -68,7 +68,8 @@ private data class QuickTile(
 @Composable
 fun HomeScreen(
     homeState: HomeUiState,
-    playbackState: PlaybackState,
+    currentTrackId: String?,
+    isPlaying: Boolean,
     history: List<PlayHistoryEntry>,
     favoriteIds: Set<String>,
     downloadedIds: Set<String>,
@@ -247,7 +248,7 @@ fun HomeScreen(
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 text = t.title,
-                                color = if (playbackState.currentTrack?.id == t.id) EnwaveColors.Emerald else EnwaveColors.TextPrimary,
+                                color = if (currentTrackId == t.id) EnwaveColors.Emerald else EnwaveColors.TextPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -362,8 +363,8 @@ fun HomeScreen(
                 val idx = viralTracks.indexOf(track)
                 TrackRow(
                     track = track,
-                    isCurrentTrack = playbackState.currentTrack?.id == track.id,
-                    isPlaying = playbackState.isPlaying,
+                    isCurrentTrack = currentTrackId == track.id,
+                    isPlaying = isPlaying,
                     isFavorite = track.id in favoriteIds,
                     isDownloaded = track.id in downloadedIds,
                     onClick = { onPlayCatalogTracks(viralTracks, idx.coerceAtLeast(0)) },
@@ -423,7 +424,7 @@ fun HomeScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = st.title,
-                            color = if (playbackState.currentTrack?.id == st.id) EnwaveColors.Emerald else EnwaveColors.TextPrimary,
+                            color = if (currentTrackId == st.id) EnwaveColors.Emerald else EnwaveColors.TextPrimary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,

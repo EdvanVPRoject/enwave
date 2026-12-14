@@ -50,6 +50,8 @@ import com.enwave.music.ui.screens.PlaylistDetailScreen
 import com.enwave.music.ui.screens.SearchScreen
 import com.enwave.music.ui.screens.SimpleTrackCollectionScreen
 import com.enwave.music.ui.theme.EnwaveColors
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 @Composable
 fun EnwaveApp(
@@ -60,7 +62,13 @@ fun EnwaveApp(
     val currentDest = backStack.lastOrNull() ?: NavDestination.Home
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
 
-    val playbackState by viewModel.playbackState.collectAsState()
+    val activeTrackStatus by remember(viewModel) {
+        viewModel.playbackState
+            .map { Pair(it.currentTrack?.id, it.isPlaying) }
+            .distinctUntilChanged()
+    }.collectAsState(initial = Pair(null, false))
+    val currentTrackId = activeTrackStatus.first
+    val isPlaying = activeTrackStatus.second
     val settings by viewModel.settings.collectAsState()
     val homeState by viewModel.homeState.collectAsState()
     val favorites by viewModel.favorites.collectAsState()
@@ -110,7 +118,8 @@ fun EnwaveApp(
                 when (currentDest) {
                     NavDestination.Home -> HomeScreen(
                         homeState = homeState,
-                        playbackState = playbackState,
+                        currentTrackId = currentTrackId,
+                        isPlaying = isPlaying,
                         history = history,
                         favoriteIds = favoriteIds,
                         downloadedIds = downloadedIds,
@@ -134,7 +143,8 @@ fun EnwaveApp(
                         results = searchResults,
                         searching = searching,
                         searchHistory = searchHistory,
-                        playbackState = playbackState,
+                        currentTrackId = currentTrackId,
+                        isPlaying = isPlaying,
                         favoriteIds = favoriteIds,
                         downloadedIds = downloadedIds,
                         downloadsMap = downloadsMap,
@@ -164,7 +174,8 @@ fun EnwaveApp(
                     is NavDestination.Catalog -> CatalogDetailScreen(
                         catalog = activeCatalog,
                         loading = loadingCatalog,
-                        playbackState = playbackState,
+                        currentTrackId = currentTrackId,
+                        isPlaying = isPlaying,
                         favoriteIds = favoriteIds,
                         downloadedIds = downloadedIds,
                         downloadsMap = downloadsMap,
@@ -179,7 +190,8 @@ fun EnwaveApp(
                         subtitle = "${favorites.size} lagu favorit",
                         emptyMessage = "Belum ada lagu yang disukai. Ketuk ikon hati pada lagu favoritmu.",
                         tracks = favorites,
-                        playbackState = playbackState,
+                        currentTrackId = currentTrackId,
+                        isPlaying = isPlaying,
                         favoriteIds = favoriteIds,
                         downloadedIds = downloadedIds,
                         downloadsMap = downloadsMap,
@@ -191,7 +203,8 @@ fun EnwaveApp(
 
                     NavDestination.Downloads -> DownloadsDetailScreen(
                         records = offlineRecords,
-                        playbackState = playbackState,
+                        currentTrackId = currentTrackId,
+                        isPlaying = isPlaying,
                         favoriteIds = favoriteIds,
                         downloadsMap = downloadsMap,
                         onBack = { viewModel.handleStepBack() },
@@ -203,7 +216,8 @@ fun EnwaveApp(
 
                     NavDestination.History -> HistoryDetailScreen(
                         entries = history,
-                        playbackState = playbackState,
+                        currentTrackId = currentTrackId,
+                        isPlaying = isPlaying,
                         favoriteIds = favoriteIds,
                         downloadedIds = downloadedIds,
                         downloadsMap = downloadsMap,
@@ -215,7 +229,8 @@ fun EnwaveApp(
 
                     is NavDestination.Playlist -> PlaylistDetailScreen(
                         playlist = activePlaylist,
-                        playbackState = playbackState,
+                        currentTrackId = currentTrackId,
+                        isPlaying = isPlaying,
                         favoriteIds = favoriteIds,
                         downloadedIds = downloadedIds,
                         downloadsMap = downloadsMap,
@@ -228,16 +243,11 @@ fun EnwaveApp(
                 }
             }
 
-            // Floating Mini Player Bar
-            if (playbackState.currentTrack != null) {
-                val cur = playbackState.currentTrack!!
-                MiniPlayerBar(
-                    state = playbackState,
-                    isFavorite = cur.id in favoriteIds,
-                    onExpand = { viewModel.setPlayerExpanded(true) },
-                    onToggleFavorite = { viewModel.toggleFavorite(cur) },
-                    onPlayPause = { viewModel.player.togglePlayPause() },
-                    onNext = { viewModel.player.next() }
+            // Floating Mini Player Bar (isolated recomposition scope)
+            if (currentTrackId != null) {
+                MiniPlayerBarHost(
+                    viewModel = viewModel,
+                    favoriteIds = favoriteIds
                 )
             }
 
@@ -284,45 +294,26 @@ fun EnwaveApp(
             }
         }
 
-        // Fullscreen 120Hz NowPlaying Overlay
+        // Fullscreen 120Hz NowPlaying Overlay (isolated recomposition scope)
         AnimatedVisibility(
-            visible = isPlayerExpanded && playbackState.currentTrack != null,
+            visible = isPlayerExpanded && currentTrackId != null,
             enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
             exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
         ) {
-            val cur = playbackState.currentTrack
-            NowPlayingScreen(
-                state = playbackState,
+            NowPlayingScreenHost(
+                viewModel = viewModel,
                 preferredQuality = settings.preferredQuality,
-                isFavorite = cur != null && cur.id in favoriteIds,
-                isDownloaded = cur != null && cur.id in downloadedIds,
-                remoteSync = remoteSync,
-                onCollapse = { viewModel.setPlayerExpanded(false) },
-                onTogglePlayPause = { viewModel.player.togglePlayPause() },
-                onPrev = { viewModel.player.previous() },
-                onNext = { viewModel.player.next() },
-                onSeek = { viewModel.player.seekTo(it) },
-                onToggleShuffle = { viewModel.player.toggleShuffle() },
-                onCycleRepeat = { viewModel.player.cycleRepeatMode() },
-                onToggleFavorite = { viewModel.toggleFavorite(it) },
-                onDownloadTrack = { viewModel.downloadTrack(it) },
-                onOpenPlaylistPicker = { viewModel.openPlaylistPicker(it) },
-                onMoreTrack = { viewModel.openActionSheet(it) },
-                onAdjustLyricOffset = { viewModel.player.adjustLyricOffset(it) },
-                onResetLyricOffset = { viewModel.player.resetLyricOffset() },
-                onJumpToQueueIndex = { viewModel.player.jumpToQueueIndex(it) },
-                onRemoveFromQueue = { viewModel.player.removeFromQueue(it) },
-                onClearUpcoming = { viewModel.player.clearUpcomingQueue() },
-                onToggleAutoPlay = { viewModel.player.setAutoPlayEnabled(it) },
-                onSelectQuality = { viewModel.updatePreferredQuality(it) },
-                onApplyEq = { viewModel.player.applyEq(it) },
-                onSelectSleepTimer = { viewModel.player.setSleepTimer(it) },
-                onHandoffDevice = { viewModel.handoffToDevice(it) }
+                favoriteIds = favoriteIds,
+                downloadedIds = downloadedIds,
+                remoteSync = remoteSync
             )
         }
 
         // Toast Pill
-        val toastText = toastMessage ?: playbackState.errorMessage
+        val playbackError by remember(viewModel) {
+            viewModel.playbackState.map { it.errorMessage }.distinctUntilChanged()
+        }.collectAsState(initial = null)
+        val toastText = toastMessage ?: playbackError
         AnimatedVisibility(
             visible = !toastText.isNullOrBlank(),
             enter = fadeIn(),
@@ -395,4 +386,61 @@ fun EnwaveApp(
             onHandoff = { viewModel.handoffToDevice(it) }
         )
     }
+}
+
+@Composable
+private fun MiniPlayerBarHost(
+    viewModel: EnwaveViewModel,
+    favoriteIds: Set<String>
+) {
+    val playbackState by viewModel.playbackState.collectAsState()
+    val cur = playbackState.currentTrack ?: return
+    MiniPlayerBar(
+        state = playbackState,
+        isFavorite = cur.id in favoriteIds,
+        onExpand = { viewModel.setPlayerExpanded(true) },
+        onToggleFavorite = { viewModel.toggleFavorite(cur) },
+        onPlayPause = { viewModel.player.togglePlayPause() },
+        onNext = { viewModel.player.next() }
+    )
+}
+
+@Composable
+private fun NowPlayingScreenHost(
+    viewModel: EnwaveViewModel,
+    preferredQuality: com.enwave.music.model.AudioQuality,
+    favoriteIds: Set<String>,
+    downloadedIds: Set<String>,
+    remoteSync: com.enwave.music.data.RemoteSyncSnapshot
+) {
+    val playbackState by viewModel.playbackState.collectAsState()
+    val cur = playbackState.currentTrack
+    NowPlayingScreen(
+        state = playbackState,
+        preferredQuality = preferredQuality,
+        isFavorite = cur != null && cur.id in favoriteIds,
+        isDownloaded = cur != null && cur.id in downloadedIds,
+        remoteSync = remoteSync,
+        onCollapse = { viewModel.setPlayerExpanded(false) },
+        onTogglePlayPause = { viewModel.player.togglePlayPause() },
+        onPrev = { viewModel.player.previous() },
+        onNext = { viewModel.player.next() },
+        onSeek = { viewModel.player.seekTo(it) },
+        onToggleShuffle = { viewModel.player.toggleShuffle() },
+        onCycleRepeat = { viewModel.player.cycleRepeatMode() },
+        onToggleFavorite = { viewModel.toggleFavorite(it) },
+        onDownloadTrack = { viewModel.downloadTrack(it) },
+        onOpenPlaylistPicker = { viewModel.openPlaylistPicker(it) },
+        onMoreTrack = { viewModel.openActionSheet(it) },
+        onAdjustLyricOffset = { viewModel.player.adjustLyricOffset(it) },
+        onResetLyricOffset = { viewModel.player.resetLyricOffset() },
+        onJumpToQueueIndex = { viewModel.player.jumpToQueueIndex(it) },
+        onRemoveFromQueue = { viewModel.player.removeFromQueue(it) },
+        onClearUpcoming = { viewModel.player.clearUpcomingQueue() },
+        onToggleAutoPlay = { viewModel.player.setAutoPlayEnabled(it) },
+        onSelectQuality = { viewModel.updatePreferredQuality(it) },
+        onApplyEq = { viewModel.player.applyEq(it) },
+        onSelectSleepTimer = { viewModel.player.setSleepTimer(it) },
+        onHandoffDevice = { viewModel.handoffToDevice(it) }
+    )
 }
