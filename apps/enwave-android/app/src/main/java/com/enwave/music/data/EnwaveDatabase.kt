@@ -11,6 +11,7 @@ import com.enwave.music.model.OfflineTrackRecord
 import com.enwave.music.model.PlayHistoryEntry
 import com.enwave.music.model.PlaylistDetail
 import com.enwave.music.model.PlaylistSummary
+import com.enwave.music.model.TasteProfile
 import com.enwave.music.model.TrackItem
 import org.json.JSONObject
 import java.io.File
@@ -20,7 +21,7 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
 
     companion object {
         private const val DB_NAME = "enwave_native.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -100,6 +101,18 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             CREATE TABLE IF NOT EXISTS kv_settings (
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS taste_signals (
+                entity_key TEXT PRIMARY KEY,
+                entity_type TEXT NOT NULL,
+                score REAL NOT NULL DEFAULT 0.0,
+                play_count INTEGER NOT NULL DEFAULT 0,
+                skip_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
             )
             """.trimIndent()
         )
@@ -517,5 +530,113 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             try { File(rec.localFilePath).delete() } catch (_: Throwable) {}
             rec.localArtworkPath?.let { p -> try { File(p).delete() } catch (_: Throwable) {} }
         }
+    }
+
+    // --- Behavioral Taste Profile (YouTube Music-style local learning) ---
+
+    @Synchronized
+    private fun upsertTasteSignal(
+        entityKey: String,
+        entityType: String,
+        deltaScore: Double,
+        isPlay: Boolean = false,
+        isSkip: Boolean = false
+    ) {
+        val now = System.currentTimeMillis()
+        var currentScore = 0.0
+        var plays = 0
+        var skips = 0
+        readableDatabase.rawQuery(
+            "SELECT score, play_count, skip_count FROM taste_signals WHERE entity_key = ?",
+            arrayOf(entityKey)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                currentScore = c.getDouble(0)
+                plays = c.getInt(1)
+                skips = c.getInt(2)
+            }
+        }
+        val nextScore = (currentScore + deltaScore).coerceIn(-20.0, 30.0)
+        val cv = ContentValues().apply {
+            put("entity_key", entityKey)
+            put("entity_type", entityType)
+            put("score", nextScore)
+            put("play_count", plays + if (isPlay) 1 else 0)
+            put("skip_count", skips + if (isSkip) 1 else 0)
+            put("updated_at", now)
+        }
+        writableDatabase.insertWithOnConflict("taste_signals", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun recordListeningSignal(
+        track: TrackItem,
+        vibe: TrackVibe,
+        playedMs: Long,
+        totalDurationMs: Long,
+        isExplicitSkip: Boolean,
+        isLiked: Boolean = false
+    ) {
+        val artistNorm = MetadataSanitizer.normalizeText(track.artist)
+        val artistKey = if (artistNorm.length >= 2) "artist:$artistNorm" else null
+        val vibeKey = "vibe:${vibe.name}"
+        val trackKey = "track:${track.id}"
+
+        when {
+            isLiked -> {
+                artistKey?.let { upsertTasteSignal(it, "artist", 3.5, isPlay = false) }
+                upsertTasteSignal(vibeKey, "vibe", 1.5, isPlay = false)
+                upsertTasteSignal(trackKey, "track", 4.0, isPlay = false)
+            }
+            isExplicitSkip && playedMs < 20_000L && (totalDurationMs <= 0L || playedMs.toDouble() / totalDurationMs < 0.25) -> {
+                artistKey?.let { upsertTasteSignal(it, "artist", -2.2, isSkip = true) }
+                upsertTasteSignal(vibeKey, "vibe", -0.8, isSkip = true)
+                upsertTasteSignal(trackKey, "track", -5.0, isSkip = true)
+            }
+            playedMs >= 20_000L && (totalDurationMs > 0L && playedMs.toDouble() / totalDurationMs >= 0.70) -> {
+                artistKey?.let { upsertTasteSignal(it, "artist", 2.2, isPlay = true) }
+                upsertTasteSignal(vibeKey, "vibe", 1.1, isPlay = true)
+                upsertTasteSignal(trackKey, "track", 1.5, isPlay = true)
+            }
+            playedMs >= 45_000L -> {
+                artistKey?.let { upsertTasteSignal(it, "artist", 1.0, isPlay = true) }
+                upsertTasteSignal(vibeKey, "vibe", 0.5, isPlay = true)
+            }
+        }
+    }
+
+    @Synchronized
+    fun recordDeadTrack(trackId: String) {
+        if (trackId.isBlank()) return
+        upsertTasteSignal("track:$trackId", "track", -12.0, isSkip = true)
+    }
+
+    @Synchronized
+    fun loadTasteProfile(): TasteProfile {
+        val artistScores = HashMap<String, Float>()
+        val vibeScores = HashMap<String, Float>()
+        val penalizedTracks = HashSet<String>()
+        try {
+            readableDatabase.rawQuery(
+                "SELECT entity_key, entity_type, score FROM taste_signals ORDER BY updated_at DESC LIMIT 300",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val key = c.getString(0)
+                    val type = c.getString(1)
+                    val score = c.getDouble(2).toFloat()
+                    when (type) {
+                        "artist" -> artistScores[key.removePrefix("artist:")] = score
+                        "vibe" -> vibeScores[key.removePrefix("vibe:")] = score
+                        "track" -> if (score <= -4.0f) penalizedTracks.add(key.removePrefix("track:"))
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        return TasteProfile(
+            artistScores = artistScores,
+            vibeScores = vibeScores,
+            penalizedTrackIds = penalizedTracks
+        )
     }
 }

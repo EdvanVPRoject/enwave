@@ -93,6 +93,20 @@ object MetadataSanitizer {
         return s
     }
 
+    private val LOW_QUALITY_RIP_MARKERS = listOf(
+        "yt5s.com", "yt5s.io", "y2mate.com", "y2mate", "ssstik.io", "ssstik",
+        "mp3juices", "savefrom.net", "snaptik", "x2convert", "flvto", "ytmp3",
+        "128 kbps", "128kbps", "96 kbps", "96kbps", "64 kbps", "64kbps",
+        "voice memo", "rekaman hp", "fancam", "live cam", "earrape", "bass boosted 1000"
+    )
+
+    fun isLowQualityRip(rawTitle: String, rawUploader: String = ""): Boolean {
+        val tLow = rawTitle.lowercase()
+        val uLow = rawUploader.lowercase()
+        if (LOW_QUALITY_RIP_MARKERS.any { tLow.contains(it) || uLow.contains(it) }) return true
+        return false
+    }
+
     fun isJunkArtistName(artist: String): Boolean {
         val trimmed = artist.trim()
         if (trimmed.isEmpty()) return true

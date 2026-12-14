@@ -96,6 +96,9 @@ class EnwavePlaybackService : Service() {
     private var repeatMode: RepeatMode = RepeatMode.OFF
     private var autoPlayEnabled: Boolean = true
     private var isFetchingAutoPlay: Boolean = false
+    private var pendingAutoPlayImmediately: Boolean = false
+    private var consecutiveDeadTrackSkips: Int = 0
+    private var activeTrackStartedElapsedMs: Long = 0L
     private var currentEq: EqSettings = EqSettings()
 
     private var lyricLines: List<LyricLine> = emptyList()
@@ -221,6 +224,7 @@ class EnwavePlaybackService : Service() {
                 }
                 Player.STATE_READY -> {
                     retryCountForCurrentTrack = 0
+                    consecutiveDeadTrackSkips = 0
                     currentErrorMessage = null
                     updateLegacyMediaSession()
                     postNotification(promoteForeground = exoPlayer.isPlaying)
@@ -269,8 +273,22 @@ class EnwavePlaybackService : Service() {
                 return
             }
 
-            // Track stream is dead -> automatically advance to next playable track instead of getting stuck!
+            // Track stream is dead -> record dead track penalty and advance up to 4 times max to prevent infinite loops
             retryCountForCurrentTrack = 0
+            if (cur != null) {
+                val deadId = cur.id
+                serviceScope.launch(Dispatchers.IO) { db.recordDeadTrack(deadId) }
+            }
+            consecutiveDeadTrackSkips++
+            if (consecutiveDeadTrackSkips > 4) {
+                consecutiveDeadTrackSkips = 0
+                currentErrorMessage = "Beberapa stream tidak tersedia. Coba pilih lagu lain atau cek koneksi."
+                exoPlayer.pause()
+                publishSnapshot()
+                postNotification(promoteForeground = false)
+                return
+            }
+
             currentErrorMessage = "Stream tidak tersedia, lanjut lagu berikutnya"
             if (exoPlayer.hasNextMediaItem()) {
                 exoPlayer.seekToNextMediaItem()
@@ -561,10 +579,8 @@ class EnwavePlaybackService : Service() {
 
     fun skipToNext() {
         val cur = playlistTracks.getOrNull(currentIndex)
-        if (repeatMode == RepeatMode.ONE && cur != null) {
-            exoPlayer.seekTo(0L)
-            exoPlayer.play()
-            return
+        if (cur != null && !cur.isLive) {
+            recordBehaviorForTrack(cur, isExplicitSkip = true)
         }
         if (exoPlayer.hasNextMediaItem()) {
             exoPlayer.seekToNextMediaItem()
@@ -576,6 +592,9 @@ class EnwavePlaybackService : Service() {
             exoPlayer.play()
         } else if (autoPlayEnabled && cur != null && !cur.isLive) {
             fetchAndAppendAutoPlay(cur, autoPlayImmediately = true)
+        } else if (repeatMode == RepeatMode.ONE && cur != null) {
+            exoPlayer.seekTo(0L)
+            exoPlayer.play()
         }
     }
 
@@ -747,10 +766,29 @@ class EnwavePlaybackService : Service() {
         }
     }
 
+    private fun recordBehaviorForTrack(track: TrackItem, isExplicitSkip: Boolean) {
+        if (track.isLive || activeTrackStartedElapsedMs <= 0L) return
+        val playedMs = (SystemClock.elapsedRealtime() - activeTrackStartedElapsedMs).coerceAtLeast(0L)
+        val totalMs = track.durationMs ?: exoPlayer.duration.takeIf { it > 0L } ?: 0L
+        val vibe = com.enwave.music.data.RecommendationEngine.classifyTrackVibe(
+            track.title, track.artist, track.category, track.durationMs
+        )
+        serviceScope.launch(Dispatchers.IO) {
+            db.recordListeningSignal(
+                track = track,
+                vibe = vibe,
+                playedMs = playedMs,
+                totalDurationMs = totalMs,
+                isExplicitSkip = isExplicitSkip
+            )
+        }
+    }
+
     private fun onTrackActivated(newIndex: Int, pushPreviousToHistory: Boolean) {
         if (newIndex !in playlistTracks.indices) return
         val prevTrack = playlistTracks.getOrNull(currentIndex)
         if (pushPreviousToHistory && prevTrack != null && newIndex != currentIndex) {
+            recordBehaviorForTrack(prevTrack, isExplicitSkip = false)
             pushHistory(prevTrack)
         }
         currentIndex = newIndex
@@ -759,6 +797,7 @@ class EnwavePlaybackService : Service() {
         activeTrackId = track.id
 
         if (isNewTrack) {
+            activeTrackStartedElapsedMs = SystemClock.elapsedRealtime()
             lyricLines = emptyList()
             plainLyrics = null
             activeLyricIndex = -1
@@ -796,8 +835,14 @@ class EnwavePlaybackService : Service() {
     }
 
     private fun fetchAndAppendAutoPlay(seed: TrackItem, autoPlayImmediately: Boolean) {
-        if (isFetchingAutoPlay) return
+        if (isFetchingAutoPlay) {
+            if (autoPlayImmediately) {
+                pendingAutoPlayImmediately = true
+            }
+            return
+        }
         isFetchingAutoPlay = true
+        pendingAutoPlayImmediately = autoPlayImmediately
         publishSnapshot()
 
         autoPlayJob?.cancel()
@@ -805,6 +850,7 @@ class EnwavePlaybackService : Service() {
             try {
                 val quality = withContext(Dispatchers.IO) { db.loadSettings().preferredQuality }
                 val historyEntries = withContext(Dispatchers.IO) { db.listHistory(25) }
+                val tasteProfile = withContext(Dispatchers.IO) { db.loadTasteProfile() }
 
                 val excludedIds = HashSet<String>().apply {
                     add(seed.id)
@@ -824,7 +870,14 @@ class EnwavePlaybackService : Service() {
                 }
 
                 var recs = withContext(Dispatchers.IO) {
-                    api.recommendNextTracks(seed, excludedIds, excludedTitles, quality, limit = 6)
+                    api.recommendNextTracks(
+                        seed = seed,
+                        excludedIds = excludedIds,
+                        excludedNormTitles = excludedTitles,
+                        quality = quality,
+                        limit = 6,
+                        tasteProfile = tasteProfile
+                    )
                 }
 
                 // Fallback to Viral Indonesia / Global if strict niche query returned 0
@@ -835,7 +888,7 @@ class EnwavePlaybackService : Service() {
                         "viral-global"
                     }
                     val cat = withContext(Dispatchers.IO) { api.getCatalog(fallbackSlug, quality) }
-                    recs = cat.tracks.filter { it.id !in excludedIds }.take(5)
+                    recs = cat.tracks.filter { it.id !in excludedIds && it.id !in tasteProfile.penalizedTrackIds }.take(5)
                 }
 
                 if (recs.isNotEmpty()) {
@@ -845,7 +898,7 @@ class EnwavePlaybackService : Service() {
                     exoPlayer.addMediaItems(resolvedRecs.map { buildMediaItem(it) })
                     Log.i(TAG, "Auto-Play appended ${resolvedRecs.size} native tracks into ExoPlayer playlist!")
 
-                    if (autoPlayImmediately && startNewIdx < playlistTracks.size) {
+                    if (pendingAutoPlayImmediately && startNewIdx < playlistTracks.size) {
                         exoPlayer.seekTo(startNewIdx, 0L)
                         exoPlayer.prepare()
                         exoPlayer.play()
@@ -858,6 +911,7 @@ class EnwavePlaybackService : Service() {
                 Log.w(TAG, "Auto-Play background fetch failed", t)
             } finally {
                 isFetchingAutoPlay = false
+                pendingAutoPlayImmediately = false
                 publishSnapshot()
             }
         }

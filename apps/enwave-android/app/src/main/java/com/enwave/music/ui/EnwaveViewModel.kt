@@ -396,6 +396,19 @@ class EnwaveViewModel : ViewModel() {
     fun toggleFavorite(track: TrackItem) {
         viewModelScope.launch(Dispatchers.IO) {
             val added = db.toggleFavorite(track)
+            if (added) {
+                val vibe = com.enwave.music.data.RecommendationEngine.classifyTrackVibe(
+                    track.title, track.artist, track.category, track.durationMs
+                )
+                db.recordListeningSignal(
+                    track = track,
+                    vibe = vibe,
+                    playedMs = 0L,
+                    totalDurationMs = track.durationMs ?: 0L,
+                    isExplicitSkip = false,
+                    isLiked = true
+                )
+            }
             val favs = db.listFavorites()
             _favorites.value = favs
             _favoriteIds.value = favs.map { it.id }.toSet()

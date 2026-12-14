@@ -1,7 +1,9 @@
 package com.enwave.music.data
 
+import com.enwave.music.model.TasteProfile
 import com.enwave.music.model.TrackItem
 import com.enwave.music.model.TrackSource
+import java.util.Calendar
 
 enum class TrackVibe {
     INDIE_ID,
@@ -170,7 +172,9 @@ object RecommendationEngine {
         candidates: List<TrackItem>,
         excludedIds: Set<String>,
         excludedNormTitles: Set<String>,
-        limit: Int
+        limit: Int,
+        tasteProfile: TasteProfile = TasteProfile.EMPTY,
+        hourOfDay: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
     ): List<TrackItem> {
         val seedNormTitle = MetadataSanitizer.normalizeText(
             MetadataSanitizer.cleanTitleForLyrics(seed.title, seed.artist).first
@@ -180,8 +184,13 @@ object RecommendationEngine {
         val seedIsRemixOrMix = seedVibe == TrackVibe.DJ_REMIX || seedVibe == TrackVibe.LONG_MIX
 
         val scored = dedupByNormalizedTitle(candidates).mapNotNull { cand ->
-            if (cand.id == seed.trackId || cand.id in excludedIds) return@mapNotNull null
+            if (cand.id == seed.trackId || cand.id in excludedIds || cand.id in tasteProfile.penalizedTrackIds) {
+                return@mapNotNull null
+            }
             if (cand.isLive || cand.source == TrackSource.ITUNES_PREVIEW || cand.source == TrackSource.YOUTUBE) {
+                return@mapNotNull null
+            }
+            if (cand.qualityScore < 28) {
                 return@mapNotNull null
             }
             val (cleanCt, _) = MetadataSanitizer.cleanTitleForLyrics(cand.title, cand.artist)
@@ -227,30 +236,68 @@ object RecommendationEngine {
                 else if (cand.durationMs < 60_000L) score -= 50
             }
 
-            // 5. Native audio stream boost
+            // 5. Native audio stream boost + Audio Quality Score
             score += when (cand.source) {
-                TrackSource.OFFLINE, TrackSource.ARCHIVE_FLAC, TrackSource.AUDIUS -> 20
+                TrackSource.OFFLINE -> 26
+                TrackSource.ARCHIVE_FLAC -> 24
+                TrackSource.AUDIUS -> 18
                 else -> 0
             }
+            score += ((cand.qualityScore - 50) * 0.9).toInt()
 
-            // 6. Artist variety
+            // 6. Behavioral Taste Profile (YouTube Music-style learned affinity & skip penalty)
             val candNormArtist = MetadataSanitizer.normalizeText(cand.artist)
+            val artistAffinity = tasteProfile.artistScores[candNormArtist] ?: 0f
+            val vibeAffinity = tasteProfile.vibeScores[candVibe.name] ?: 0f
+            score += (artistAffinity * 6f).toInt().coerceIn(-36, 36)
+            score += (vibeAffinity * 4f).toInt().coerceIn(-18, 18)
+
+            // 7. Subtle time-of-day mood context
+            val isLateNight = hourOfDay >= 22 || hourOfDay <= 5
+            if (isLateNight && candVibe in setOf(TrackVibe.LOFI_CHILL, TrackVibe.JAZZ_ACOUSTIC, TrackVibe.INDIE_ID)) {
+                score += 6
+            } else if (!isLateNight && hourOfDay in 7..17 && candVibe in setOf(TrackVibe.POP_ID, TrackVibe.POP_GLOBAL, TrackVibe.ELECTRONIC)) {
+                score += 4
+            }
+
+            // 8. Artist variety
             if (seedNormArtist.isNotEmpty() && candNormArtist != seedNormArtist) {
                 score += 8
             }
 
             if (score < 0) null else (score to cand)
-        }.sortedByDescending { it.first }
+        }.sortedByDescending { it.first }.toMutableList()
 
+        // Diversity pass: max 2 per artist & avoid back-to-back identical artists
         val finalList = mutableListOf<TrackItem>()
         val artistCounts = HashMap<String, Int>()
-        for ((_, track) in scored) {
+        val deferred = mutableListOf<Pair<Int, TrackItem>>()
+        var lastArtist = seedNormArtist
+
+        for (pair in scored) {
+            val track = pair.second
             val aKey = MetadataSanitizer.normalizeText(track.artist)
             val cnt = artistCounts.getOrDefault(aKey, 0)
             if (cnt >= 2) continue
+            if (aKey.isNotEmpty() && aKey == lastArtist) {
+                deferred.add(pair)
+                continue
+            }
             artistCounts[aKey] = cnt + 1
             finalList.add(track)
+            lastArtist = aKey
             if (finalList.size >= limit) break
+        }
+
+        if (finalList.size < limit) {
+            for ((_, track) in deferred) {
+                val aKey = MetadataSanitizer.normalizeText(track.artist)
+                val cnt = artistCounts.getOrDefault(aKey, 0)
+                if (cnt >= 2) continue
+                artistCounts[aKey] = cnt + 1
+                finalList.add(track)
+                if (finalList.size >= limit) break
+            }
         }
         return finalList
     }

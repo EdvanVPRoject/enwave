@@ -93,7 +93,8 @@ data class TrackItem(
     val isLive: Boolean = false,
     val fileExt: String? = null,
     val category: String? = null,
-    val releaseYear: Int? = null
+    val releaseYear: Int? = null,
+    val qualityScore: Int = 50
 ) {
     fun qualityBadgeLabel(): String {
         val fmt = formatLabel.lowercase()
@@ -124,6 +125,7 @@ data class TrackItem(
         put("fileExt", fileExt ?: JSONObject.NULL)
         put("category", category ?: JSONObject.NULL)
         put("releaseYear", releaseYear ?: JSONObject.NULL)
+        put("qualityScore", qualityScore)
     }
 
     companion object {
@@ -146,9 +148,20 @@ data class TrackItem(
                 isLive = obj.optBoolean("isLive", false),
                 fileExt = obj.optString("fileExt", "").takeIf { it.isNotEmpty() && !obj.isNull("fileExt") },
                 category = obj.optString("category", "").takeIf { it.isNotEmpty() && !obj.isNull("category") },
-                releaseYear = if (obj.isNull("releaseYear") || !obj.has("releaseYear")) null else obj.optInt("releaseYear").takeIf { it > 0 }
+                releaseYear = if (obj.isNull("releaseYear") || !obj.has("releaseYear")) null else obj.optInt("releaseYear").takeIf { it > 0 },
+                qualityScore = obj.optInt("qualityScore", 50).coerceIn(0, 100)
             )
         }
+    }
+}
+
+data class TasteProfile(
+    val artistScores: Map<String, Float> = emptyMap(),
+    val vibeScores: Map<String, Float> = emptyMap(),
+    val penalizedTrackIds: Set<String> = emptySet()
+) {
+    companion object {
+        val EMPTY = TasteProfile()
     }
 }
 

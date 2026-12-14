@@ -3,6 +3,7 @@ package com.enwave.music.data
 import com.enwave.music.model.AudioQuality
 import com.enwave.music.model.CatalogDetail
 import com.enwave.music.model.LyricsResult
+import com.enwave.music.model.TasteProfile
 import com.enwave.music.model.TrackItem
 import com.enwave.music.model.TrackSource
 import kotlinx.coroutines.Dispatchers
@@ -47,15 +48,69 @@ class MusicApiRepository(
                 val t = data.optJSONObject(i) ?: continue
                 val id = t.optString("id", "").trim()
                 if (id.isEmpty()) continue
+                if (t.optBoolean("is_unlisted", false)) continue
+                if (t.has("is_streamable") && !t.optBoolean("is_streamable", true)) continue
+
                 val rawTitle = t.optString("title", "Tanpa Judul")
-                val rawArtist = t.optJSONObject("user")?.optString("name", "Audius Artist") ?: "Audius Artist"
+                val userObj = t.optJSONObject("user")
+                val rawArtist = userObj?.optString("name", "Audius Artist") ?: "Audius Artist"
+
+                // Hard-reject obvious low-quality rips (yt5s, y2mate, 128kbps, voice memos, etc.)
+                if (MetadataSanitizer.isLowQualityRip(rawTitle, rawArtist)) continue
+
                 val (title, artist) = MetadataSanitizer.sanitizeAudiusTitleArtist(rawTitle, rawArtist)
                 val durationSecs = if (t.has("duration") && !t.isNull("duration")) t.optLong("duration", -1L) else -1L
-                if (durationSecs in 0L..14L) continue
+                if (durationSecs in 0L..29L) continue
                 val durationMs = durationSecs.takeIf { it > 0L }?.times(1000L)
                 val artwork = MetadataSanitizer.pickHealthyAudiusArtwork(t.optJSONObject("artwork"))
                 val isDownloadable = t.optBoolean("is_downloadable", false) ||
                     (t.optJSONObject("download")?.optBoolean("is_downloadable", false) == true)
+
+                // Compute real Audio & Credibility Quality Score (0..100)
+                val isVerified = userObj?.optBoolean("is_verified", false) == true
+                val playCount = t.optLong("play_count", -1L)
+                val favCount = t.optLong("favorite_count", 0L)
+                val repostCount = t.optLong("repost_count", 0L)
+                val followerCount = userObj?.optLong("follower_count", 0L) ?: 0L
+
+                var qualityScore = 50
+                if (isVerified) qualityScore += 22
+                if (playCount >= 0L) {
+                    qualityScore += when {
+                        playCount >= 50_000L -> 18
+                        playCount >= 5_000L -> 12
+                        playCount >= 500L -> 6
+                        playCount >= 50L -> 2
+                        playCount < 10L && !isVerified -> -20
+                        else -> -6
+                    }
+                }
+                qualityScore += when {
+                    favCount >= 1_000L -> 10
+                    favCount >= 100L -> 6
+                    favCount >= 10L -> 3
+                    else -> 0
+                }
+                qualityScore += when {
+                    repostCount >= 100L -> 5
+                    repostCount >= 10L -> 2
+                    else -> 0
+                }
+                qualityScore += when {
+                    followerCount >= 10_000L -> 8
+                    followerCount >= 500L -> 4
+                    else -> 0
+                }
+                qualityScore += if (artwork != null) 6 else -12
+                if (isDownloadable) qualityScore += 4
+                if (durationSecs in 90L..480L) qualityScore += 5
+                else if (durationSecs in 30L..59L) qualityScore -= 18
+                if (MetadataSanitizer.isJunkArtistName(artist)) qualityScore -= 24
+                qualityScore = qualityScore.coerceIn(0, 100)
+
+                // Quality Gate: drop very low-quality / spam uploads automatically
+                if (qualityScore < 28) continue
+
                 val streamUrl = "$base/v1/tracks/$id/stream?app_name=ENWave"
                 val downloadUrl = if (isDownloadable) "$base/v1/tracks/$id/download?app_name=ENWave" else null
                 val releaseDate = t.optString("release_date", "").ifBlank { t.optString("created_at", "") }
@@ -63,6 +118,7 @@ class MusicApiRepository(
                 val kind = MetadataSanitizer.classifyTrackKind(title, artist, durationMs)
                 val formatLabel = when {
                     kind == "Mix Panjang" -> "320 kbps · Mix"
+                    isVerified -> "320 kbps · Studio"
                     isDownloadable -> "320 kbps · Unduh"
                     else -> "320 kbps"
                 }
@@ -83,11 +139,12 @@ class MusicApiRepository(
                         isLive = false,
                         fileExt = "mp3",
                         category = kind,
-                        releaseYear = releaseYear
+                        releaseYear = releaseYear,
+                        qualityScore = qualityScore
                     )
                 )
             }
-            return out
+            return out.sortedByDescending { it.qualityScore }
         }
 
         fun parseArchiveMetadata(
@@ -116,6 +173,10 @@ class MusicApiRepository(
                 val isMp3 = lower.endsWith(".mp3") || format.equals("VBR MP3", ignoreCase = true)
                 if (!isFlac && !(isMp3 && query.isNotBlank())) continue
 
+                // Reject low-bitrate Archive MP3s (< 160 kbps)
+                val bitrateKbps = f.optString("bitrate", "").toDoubleOrNull()?.toInt()
+                if (!isFlac && bitrateKbps != null && bitrateKbps in 1..159) continue
+
                 val ext = if (isFlac) "flac" else "mp3"
                 val title = f.optString("title", "").trim().ifEmpty {
                     name.substringAfterLast('/')
@@ -128,7 +189,13 @@ class MusicApiRepository(
                 val encodedName = name.split('/').joinToString("/") { encode(it).replace("+", "%20") }
                 val directUrl = "https://archive.org/download/$identifier/$encodedName"
                 val durationMs = f.optString("length", "").toDoubleOrNull()?.let { (it * 1000.0).toLong() }
+                if (durationMs != null && durationMs < 30_000L) continue
                 val kind = MetadataSanitizer.classifyTrackKind(title, artist, durationMs)
+                val archiveQualityScore = when {
+                    isFlac -> 95
+                    bitrateKbps != null && bitrateKbps >= 256 -> 84
+                    else -> 70
+                }
 
                 candidates.add(
                     TrackItem(
@@ -141,12 +208,13 @@ class MusicApiRepository(
                         streamUrl = directUrl,
                         downloadUrl = directUrl,
                         canDownload = true,
-                        formatLabel = if (isFlac) "FLAC Lossless" else "Archive MP3",
+                        formatLabel = if (isFlac) "FLAC Lossless" else if (bitrateKbps != null) "MP3 ${bitrateKbps}k" else "Archive MP3",
                         durationMs = durationMs,
                         isLive = false,
                         fileExt = ext,
                         category = kind,
-                        releaseYear = releaseYear
+                        releaseYear = releaseYear,
+                        qualityScore = archiveQualityScore
                     )
                 )
             }
@@ -338,6 +406,9 @@ class MusicApiRepository(
                         TrackSource.ITUNES_PREVIEW -> -240
                     }
                 }
+
+                // Reward verified/high-quality studio tracks, penalize low-quality uploads
+                score += ((track.qualityScore - 50) * 1.4).toInt()
             }
             return score
         }
@@ -369,6 +440,43 @@ class MusicApiRepository(
 
     private data class CachedCatalog(val timestampMs: Long, val detail: CatalogDetail)
     private val catalogCache = ConcurrentHashMap<String, CachedCatalog>()
+    private val similarArtistsCache = ConcurrentHashMap<String, List<String>>()
+
+    suspend fun fetchSimilarArtists(artist: String, limit: Int = 5): List<String> {
+        val clean = artist.trim()
+        val norm = MetadataSanitizer.normalizeText(clean)
+        if (norm.length < 2 || MetadataSanitizer.isJunkArtistName(clean)) return emptyList()
+        similarArtistsCache[norm]?.let { return it.take(limit) }
+
+        val searchBody = getString("https://api.deezer.com/search/artist?q=${encode(clean)}&limit=1")
+            ?: return emptyList()
+        val artistId = try {
+            JSONObject(searchBody).optJSONArray("data")?.optJSONObject(0)?.optLong("id", 0L) ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        if (artistId <= 0L) return emptyList()
+
+        val relBody = getString("https://api.deezer.com/artist/$artistId/related?limit=${limit.coerceIn(3, 10)}")
+            ?: return emptyList()
+        val names = try {
+            val arr = JSONObject(relBody).optJSONArray("data")
+            val out = mutableListOf<String>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val name = arr.optJSONObject(i)?.optString("name", "")?.trim().orEmpty()
+                    if (name.isNotEmpty()) out.add(name)
+                }
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        if (names.isNotEmpty()) {
+            similarArtistsCache[norm] = names
+        }
+        return names.take(limit)
+    }
 
     fun clearCatalogCache() {
         catalogCache.clear()
@@ -742,7 +850,8 @@ class MusicApiRepository(
         excludedIds: Set<String>,
         excludedNormTitles: Set<String>,
         quality: AudioQuality = AudioQuality.MAX,
-        limit: Int = 6
+        limit: Int = 6,
+        tasteProfile: TasteProfile = TasteProfile.EMPTY
     ): List<TrackItem> = coroutineScope {
         val recSeed = RecommendationSeed(
             trackId = seed.id,
@@ -754,7 +863,24 @@ class MusicApiRepository(
         val vibe = RecommendationEngine.classifyTrackVibe(
             seed.title, seed.artist, seed.category, seed.durationMs
         )
-        val queries = RecommendationEngine.buildContinuityQueries(recSeed, vibe).take(4)
+
+        // 1. Dynamic similar-artist graph (Deezer public API, no key required)
+        val (_, cleanSeedArtist) = MetadataSanitizer.cleanTitleForLyrics(seed.title, seed.artist)
+        val dynamicPeers = fetchSimilarArtists(cleanSeedArtist, limit = 4)
+
+        // 2. Blend dynamic similar artists + top positive taste artists + vibe continuity queries
+        val querySet = LinkedHashSet<String>()
+        if (cleanSeedArtist.isNotBlank() && !MetadataSanitizer.isJunkArtistName(cleanSeedArtist)) {
+            querySet.add(cleanSeedArtist)
+        }
+        dynamicPeers.take(3).forEach { querySet.add(it) }
+        tasteProfile.artistScores.entries
+            .filter { it.value >= 2.5f }
+            .sortedByDescending { it.value }
+            .take(1)
+            .forEach { querySet.add(it.key) }
+        RecommendationEngine.buildContinuityQueries(recSeed, vibe).forEach { querySet.add(it) }
+        val queries = querySet.take(5)
 
         val jobs = queries.map { q ->
             async {
@@ -783,7 +909,8 @@ class MusicApiRepository(
             candidates = pool,
             excludedIds = excludedIds,
             excludedNormTitles = excludedNormTitles,
-            limit = limit
+            limit = limit,
+            tasteProfile = tasteProfile
         )
     }
 

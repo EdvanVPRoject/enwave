@@ -7,6 +7,7 @@ import com.enwave.music.data.RecommendationEngine
 import com.enwave.music.data.RecommendationSeed
 import com.enwave.music.data.TrackVibe
 import com.enwave.music.model.AudioQuality
+import com.enwave.music.model.TasteProfile
 import com.enwave.music.model.TrackItem
 import com.enwave.music.model.TrackSource
 import org.json.JSONArray
@@ -219,5 +220,92 @@ class EnwaveCoreTests {
         val rankedHigh = MusicApiRepository.rankAndFilterTracks("Autumn Leaves", listOf(preview, flac, audius), AudioQuality.HIGH)
         assertEquals("audius:1", rankedHigh[0].id)
         assertEquals("archive:1", rankedHigh[1].id)
+    }
+
+    @Test
+    fun qualityGateRejectsCheapRipsAndLowCredibilityAudiusUploads() {
+        val payload = JSONObject().apply {
+            put("data", JSONArray().apply {
+                // 1. Cheap yt5s rip -> must be rejected
+                put(JSONObject().apply {
+                    put("id", "rip1")
+                    put("title", "yt5s.com - Hindia - Evaluasi (128 kbps)")
+                    put("duration", 200)
+                    put("play_count", 5000)
+                    put("user", JSONObject().apply { put("name", "UploaderX") })
+                })
+                // 2. Zero-play unverified upload without artwork -> qualityScore < 28 -> must be rejected
+                put(JSONObject().apply {
+                    put("id", "spam1")
+                    put("title", "Random Phone Recording")
+                    put("duration", 45)
+                    put("play_count", 2)
+                    put("user", JSONObject().apply {
+                        put("name", "user123456")
+                        put("is_verified", false)
+                    })
+                })
+                // 3. Verified studio upload with high plays & artwork -> must pass with high score
+                put(JSONObject().apply {
+                    put("id", "studio1")
+                    put("title", "Evaluasi")
+                    put("duration", 194)
+                    put("play_count", 120000)
+                    put("favorite_count", 4500)
+                    put("artwork", JSONObject().apply { put("480x480", "https://cdn.example.com/art.jpg") })
+                    put("user", JSONObject().apply {
+                        put("name", "Hindia")
+                        put("is_verified", true)
+                        put("follower_count", 50000)
+                    })
+                })
+            })
+        }
+
+        val parsed = MusicApiRepository.parseAudiusResponse(payload, "https://discoveryprovider.audius.co")
+        assertEquals(1, parsed.size)
+        assertEquals("audius:studio1", parsed[0].id)
+        assertTrue(parsed[0].qualityScore >= 85)
+    }
+
+    @Test
+    fun behavioralTasteProfileBoostsPreferredArtistAndExcludesPenalizedTracks() {
+        fun sample(id: String, title: String, artist: String, quality: Int = 70) = TrackItem(
+            id = id,
+            source = TrackSource.AUDIUS,
+            title = title,
+            artist = artist,
+            streamUrl = "https://example.com/$id",
+            durationMs = 210_000L,
+            qualityScore = quality
+        )
+
+        val seed = RecommendationSeed("audius:mangu", "Mangu", "Fourtwnty", "Original", 262_000L)
+        val candidates = listOf(
+            sample("t_penalized", "Runtuh", "Fiersa Besari", quality = 90),
+            sample("t_lowq", "Lagu Buram", "Hindia", quality = 20),
+            sample("t_liked_artist", "Evaluasi", "Hindia", quality = 80),
+            sample("t_other", "Zona Nyaman", "Fourtwnty", quality = 80),
+            sample("t_peer", "Gala Bunga Matahari", "Sal Priadi", quality = 85)
+        )
+        val taste = TasteProfile(
+            artistScores = mapOf("hindia" to 5.0f),
+            vibeScores = mapOf(TrackVibe.INDIE_ID.name to 3.0f),
+            penalizedTrackIds = setOf("t_penalized")
+        )
+
+        val ranked = RecommendationEngine.rankRecommendations(
+            seed = seed,
+            seedVibe = TrackVibe.INDIE_ID,
+            candidates = candidates,
+            excludedIds = emptySet(),
+            excludedNormTitles = emptySet(),
+            limit = 5,
+            tasteProfile = taste,
+            hourOfDay = 23
+        )
+        assertFalse(ranked.any { it.id == "t_penalized" })
+        assertFalse(ranked.any { it.id == "t_lowq" })
+        assertEquals("t_liked_artist", ranked.first().id)
     }
 }

@@ -1277,26 +1277,133 @@ fn pick_healthy_audius_artwork(artwork_obj: &Value) -> Option<String> {
     Some(raw.to_string())
 }
 
+pub fn is_low_quality_rip(raw_title: &str, raw_uploader: &str) -> bool {
+    let t_low = raw_title.to_lowercase();
+    let u_low = raw_uploader.to_lowercase();
+    const MARKERS: [&str; 22] = [
+        "yt5s.com",
+        "yt5s.io",
+        "y2mate.com",
+        "y2mate",
+        "ssstik.io",
+        "ssstik",
+        "mp3juices",
+        "savefrom.net",
+        "snaptik",
+        "x2convert",
+        "flvto",
+        "ytmp3",
+        "128 kbps",
+        "128kbps",
+        "96 kbps",
+        "96kbps",
+        "64 kbps",
+        "64kbps",
+        "voice memo",
+        "rekaman hp",
+        "fancam",
+        "live cam",
+    ];
+    MARKERS
+        .iter()
+        .any(|m| t_low.contains(m) || u_low.contains(m))
+}
+
 pub fn parse_audius_response(json: &Value, host: &str) -> Vec<TrackItem> {
     let base = host.trim_end_matches('/');
-    json["data"]
+    let mut scored: Vec<(i32, TrackItem)> = json["data"]
         .as_array()
         .map(|items| {
             items
                 .iter()
                 .filter_map(|t| {
                     let id = t["id"].as_str()?;
+                    if t["is_unlisted"].as_bool().unwrap_or(false) {
+                        return None;
+                    }
+                    if t.get("is_streamable")
+                        .and_then(|v| v.as_bool())
+                        .is_some_and(|ok| !ok)
+                    {
+                        return None;
+                    }
                     let raw_title = t["title"].as_str().unwrap_or("Untitled");
                     let raw_artist = t["user"]["name"].as_str().unwrap_or("Audius Artist");
+                    if is_low_quality_rip(raw_title, raw_artist) {
+                        return None;
+                    }
                     let (title, artist) = sanitize_audius_title_artist(raw_title, raw_artist);
                     let duration_secs = t["duration"].as_u64();
-                    if duration_secs.is_some_and(|s| s < 15) {
+                    if duration_secs.is_some_and(|s| s < 30) {
                         return None;
                     }
                     let duration_ms = duration_secs.map(|s| s * 1000);
                     let artwork = pick_healthy_audius_artwork(&t["artwork"]);
                     let is_downloadable = t["is_downloadable"].as_bool().unwrap_or(false)
                         || t["download"]["is_downloadable"].as_bool().unwrap_or(false);
+
+                    // Audio & credibility quality score (0..100)
+                    let is_verified = t["user"]["is_verified"].as_bool().unwrap_or(false);
+                    let play_count = t["play_count"].as_i64().unwrap_or(-1);
+                    let fav_count = t["favorite_count"].as_i64().unwrap_or(0);
+                    let repost_count = t["repost_count"].as_i64().unwrap_or(0);
+                    let follower_count = t["user"]["follower_count"].as_i64().unwrap_or(0);
+
+                    let mut q_score: i32 = 50;
+                    if is_verified {
+                        q_score += 22;
+                    }
+                    if play_count >= 0 {
+                        q_score += if play_count >= 50_000 {
+                            18
+                        } else if play_count >= 5_000 {
+                            12
+                        } else if play_count >= 500 {
+                            6
+                        } else if play_count >= 50 {
+                            2
+                        } else if play_count < 10 && !is_verified {
+                            -20
+                        } else {
+                            -6
+                        };
+                    }
+                    if fav_count >= 1_000 {
+                        q_score += 10;
+                    } else if fav_count >= 100 {
+                        q_score += 6;
+                    } else if fav_count >= 10 {
+                        q_score += 3;
+                    }
+                    if repost_count >= 100 {
+                        q_score += 5;
+                    } else if repost_count >= 10 {
+                        q_score += 2;
+                    }
+                    if follower_count >= 10_000 {
+                        q_score += 8;
+                    } else if follower_count >= 500 {
+                        q_score += 4;
+                    }
+                    q_score += if artwork.is_some() { 6 } else { -12 };
+                    if is_downloadable {
+                        q_score += 4;
+                    }
+                    if let Some(secs) = duration_secs {
+                        if (90..=480).contains(&secs) {
+                            q_score += 5;
+                        } else if secs < 60 {
+                            q_score -= 18;
+                        }
+                    }
+                    if is_junk_artist_name(&artist) {
+                        q_score -= 24;
+                    }
+                    q_score = q_score.clamp(0, 100);
+                    if q_score < 28 {
+                        return None;
+                    }
+
                     let stream_url = format!("{base}/v1/tracks/{id}/stream?app_name=ENWave");
                     let download_url = if is_downloadable {
                         Some(format!("{base}/v1/tracks/{id}/download?app_name=ENWave"))
@@ -1311,33 +1418,40 @@ pub fn parse_audius_response(json: &Value, host: &str) -> Vec<TrackItem> {
                     let kind = classify_track_kind(&title, &artist, duration_ms, false);
                     let format_label = if kind == "Mix Panjang" {
                         "320 kbps · Mix".to_string()
+                    } else if is_verified {
+                        "320 kbps · Studio".to_string()
                     } else if is_downloadable {
                         "320 kbps · Unduh".to_string()
                     } else {
                         "320 kbps".to_string()
                     };
 
-                    Some(TrackItem {
-                        id: format!("audius:{id}"),
-                        source: TrackSource::Audius,
-                        title,
-                        artist,
-                        album: t["mood"].as_str().map(|m| format!("Audius • {m}")),
-                        artwork_url: artwork,
-                        stream_url,
-                        download_url,
-                        can_download: is_downloadable,
-                        format_label,
-                        duration_ms,
-                        is_live: false,
-                        file_ext: Some("mp3".to_string()),
-                        category: Some(kind),
-                        release_year,
-                    })
+                    Some((
+                        q_score,
+                        TrackItem {
+                            id: format!("audius:{id}"),
+                            source: TrackSource::Audius,
+                            title,
+                            artist,
+                            album: t["mood"].as_str().map(|m| format!("Audius • {m}")),
+                            artwork_url: artwork,
+                            stream_url,
+                            download_url,
+                            can_download: is_downloadable,
+                            format_label,
+                            duration_ms,
+                            is_live: false,
+                            file_ext: Some("mp3".to_string()),
+                            category: Some(kind),
+                            release_year,
+                        },
+                    ))
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, item)| item).collect()
 }
 
 pub fn parse_archive_metadata(
@@ -1374,6 +1488,13 @@ pub fn parse_archive_metadata(
         let is_flac = lower.ends_with(".flac") || format.eq_ignore_ascii_case("Flac");
         let is_mp3 = lower.ends_with(".mp3") || format.eq_ignore_ascii_case("VBR MP3");
         if !is_flac && !(is_mp3 && !query.trim().is_empty()) {
+            continue;
+        }
+        let bitrate_kbps = f["bitrate"]
+            .as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|b| b as u32);
+        if !is_flac && bitrate_kbps.is_some_and(|b| b > 0 && b < 160) {
             continue;
         }
         let ext = if is_flac { "flac" } else { "mp3" };
