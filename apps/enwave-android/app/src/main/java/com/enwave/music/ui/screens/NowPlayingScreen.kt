@@ -895,16 +895,21 @@ private fun EqAndAudioTabPanel(
 
 @Composable
 private fun LiveSpectrumVisualizer(isPlaying: Boolean) {
-    val transition = rememberInfiniteTransition(label = "eqWave")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (Math.PI * 2).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = LinearEasing),
-            repeatMode = AnimRepeatMode.Restart
-        ),
-        label = "phase"
-    )
+    val phase = if (isPlaying) {
+        val transition = rememberInfiniteTransition(label = "eqWave")
+        val animated by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (Math.PI * 2).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = LinearEasing),
+                repeatMode = AnimRepeatMode.Restart
+            ),
+            label = "phase"
+        )
+        animated
+    } else {
+        0f
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -380,8 +381,7 @@ fun CatalogDetailScreen(
             }
         } else {
             val tracks = catalog?.tracks.orEmpty()
-            items(tracks, key = { "cat_${it.id}" }) { track ->
-                val idx = tracks.indexOf(track)
+            itemsIndexed(tracks, key = { idx, track -> "cat_${idx}_${track.id}" }) { idx, track ->
                 TrackRow(
                     track = track,
                     isCurrentTrack = currentTrackId == track.id,
@@ -389,7 +389,7 @@ fun CatalogDetailScreen(
                     isFavorite = track.id in favoriteIds,
                     isDownloaded = track.id in downloadedIds,
                     downloadProgress = downloadsMap[track.id],
-                    onClick = { onPlayAll(tracks, idx.coerceAtLeast(0), false) },
+                    onClick = { onPlayAll(tracks, idx, false) },
                     onFavoriteClick = { onToggleFavorite(track) },
                     onMoreClick = { onMoreTrack(track) }
                 )
@@ -469,8 +469,7 @@ fun SimpleTrackCollectionScreen(
                 }
             }
         } else {
-            items(tracks, key = { "col_${it.id}" }) { track ->
-                val idx = tracks.indexOf(track)
+            itemsIndexed(tracks, key = { idx, track -> "col_${idx}_${track.id}" }) { idx, track ->
                 TrackRow(
                     track = track,
                     isCurrentTrack = currentTrackId == track.id,
@@ -478,7 +477,7 @@ fun SimpleTrackCollectionScreen(
                     isFavorite = track.id in favoriteIds,
                     isDownloaded = track.id in downloadedIds,
                     downloadProgress = downloadsMap[track.id],
-                    onClick = { onPlayAll(tracks, idx.coerceAtLeast(0), false) },
+                    onClick = { onPlayAll(tracks, idx, false) },
                     onFavoriteClick = { onToggleFavorite(track) },
                     onMoreClick = { onMoreTrack(track) },
                     trailingExtra = extraTrailing?.let { { it(track) } }

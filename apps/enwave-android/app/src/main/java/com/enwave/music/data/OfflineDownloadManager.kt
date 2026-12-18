@@ -100,9 +100,26 @@ class OfflineDownloadManager(
         _offlineRecords.value = list
     }
 
-    fun getCachedOfflineTrack(trackId: String): OfflineTrackRecord? = offlineCache[trackId]
+    fun getCachedOfflineTrack(trackId: String): OfflineTrackRecord? {
+        val rec = offlineCache[trackId] ?: return null
+        // Fast check for file paths; content:// URIs are validated lazily or on MediaStore error
+        if (!rec.localFilePath.startsWith("content://") && !File(rec.localFilePath).exists()) {
+            offlineCache.remove(trackId)
+            scope.launch { db.deleteOfflineTrack(trackId); refreshOfflineList() }
+            return null
+        }
+        return rec
+    }
 
-    fun isDownloaded(trackId: String): Boolean = offlineCache.containsKey(trackId) || db.getOfflineTrack(trackId) != null
+    fun evictBrokenOfflineTrack(trackId: String) {
+        offlineCache.remove(trackId)
+        scope.launch {
+            db.deleteOfflineTrack(trackId)
+            refreshOfflineList()
+        }
+    }
+
+    fun isDownloaded(trackId: String): Boolean = getCachedOfflineTrack(trackId) != null || db.getOfflineTrack(trackId) != null
 
     fun deleteDownload(trackId: String) {
         offlineCache.remove(trackId)
@@ -181,6 +198,17 @@ class OfflineDownloadManager(
         }
 
         if (_downloads.value[track.id]?.status == DownloadStatus.DOWNLOADING) return
+        if (db.getOfflineTrack(track.id) != null) {
+            refreshOfflineList()
+            _downloads.update {
+                it + (track.id to DownloadProgress(
+                    trackId = track.id,
+                    title = track.title,
+                    status = DownloadStatus.COMPLETED
+                ))
+            }
+            return
+        }
 
         _downloads.update {
             it + (track.id to DownloadProgress(track.id, track.title, DownloadStatus.QUEUED))

@@ -137,6 +137,20 @@ class EnwavePlaybackService : Service() {
         }
     }
 
+    private val clearErrorRunnable = Runnable {
+        if (currentErrorMessage != null) {
+            currentErrorMessage = null
+            publishSnapshot()
+        }
+    }
+
+    private fun showTransientError(msg: String) {
+        currentErrorMessage = msg
+        mainHandler.removeCallbacks(clearErrorRunnable)
+        mainHandler.postDelayed(clearErrorRunnable, 3500L)
+        publishSnapshot()
+    }
+
     private val sleepTimerTicker = object : Runnable {
         override fun run() {
             if (sleepTimerOption == SleepTimerOption.OFF || sleepTimerOption == SleepTimerOption.END_OF_TRACK) {
@@ -229,6 +243,7 @@ class EnwavePlaybackService : Service() {
                 Player.STATE_READY -> {
                     retryCountForCurrentTrack = 0
                     consecutiveDeadTrackSkips = 0
+                    mainHandler.removeCallbacks(clearErrorRunnable)
                     currentErrorMessage = null
                     updateLegacyMediaSession()
                     postNotification(promoteForeground = exoPlayer.isPlaying)
@@ -255,7 +270,25 @@ class EnwavePlaybackService : Service() {
             Log.e(TAG, "ExoPlayer error code=${error.errorCodeName} msg=${error.message}", error)
             val curIdx = currentIndex
             val cur = playlistTracks.getOrNull(curIdx)
-            if (retryCountForCurrentTrack < 1 && cur != null) {
+            if (cur != null && cur.source == TrackSource.OFFLINE) {
+                // Downloaded file was moved or deleted externally -> clean up stale offline record
+                app.downloadManager.evictBrokenOfflineTrack(cur.id)
+                val fallbackUrl = cur.downloadUrl?.takeIf { it.startsWith("http") }
+                if (fallbackUrl != null && retryCountForCurrentTrack < 1) {
+                    retryCountForCurrentTrack++
+                    val onlineRecovered = cur.copy(
+                        source = if (cur.id.startsWith("archive:")) TrackSource.ARCHIVE_FLAC else TrackSource.AUDIUS,
+                        streamUrl = fallbackUrl
+                    )
+                    playlistTracks[curIdx] = onlineRecovered
+                    exoPlayer.replaceMediaItem(curIdx, buildMediaItem(onlineRecovered))
+                    exoPlayer.seekTo(curIdx, 0L)
+                    exoPlayer.prepare()
+                    exoPlayer.play()
+                    return
+                }
+            }
+            if (retryCountForCurrentTrack < 1 && cur != null && cur.source != TrackSource.OFFLINE) {
                 retryCountForCurrentTrack++
                 val resumePos = exoPlayer.currentPosition.coerceAtLeast(0L)
                 serviceScope.launch {
@@ -279,21 +312,20 @@ class EnwavePlaybackService : Service() {
 
             // Track stream is dead -> record dead track penalty and advance up to 4 times max to prevent infinite loops
             retryCountForCurrentTrack = 0
-            if (cur != null) {
+            if (cur != null && cur.source != TrackSource.OFFLINE) {
                 val deadId = cur.id
                 serviceScope.launch(Dispatchers.IO) { db.recordDeadTrack(deadId) }
             }
             consecutiveDeadTrackSkips++
             if (consecutiveDeadTrackSkips > 4) {
                 consecutiveDeadTrackSkips = 0
-                currentErrorMessage = "Beberapa stream tidak tersedia. Coba pilih lagu lain atau cek koneksi."
                 exoPlayer.pause()
-                publishSnapshot()
+                showTransientError("Beberapa stream tidak tersedia. Coba pilih lagu lain atau cek koneksi.")
                 postNotification(promoteForeground = false)
                 return
             }
 
-            currentErrorMessage = "Stream tidak tersedia, lanjut lagu berikutnya"
+            showTransientError("Stream tidak tersedia, lanjut lagu berikutnya")
             if (exoPlayer.hasNextMediaItem()) {
                 exoPlayer.seekToNextMediaItem()
                 exoPlayer.prepare()
@@ -301,7 +333,6 @@ class EnwavePlaybackService : Service() {
             } else if (autoPlayEnabled && cur != null && !cur.isLive) {
                 fetchAndAppendAutoPlay(cur, autoPlayImmediately = true)
             } else {
-                publishSnapshot()
                 postNotification(promoteForeground = false)
             }
         }
@@ -483,13 +514,31 @@ class EnwavePlaybackService : Service() {
             effectiveStartIndex = safeStart
         }
 
+        // Cancel any previous auto-play fetch so stale recommendations never hijack the new queue
+        autoPlayJob?.cancel()
+        isFetchingAutoPlay = false
+        pendingAutoPlayImmediately = false
+        consecutiveDeadTrackSkips = 0
+        mainHandler.removeCallbacks(clearErrorRunnable)
+
         playlistTracks.clear()
         playlistTracks.addAll(ordered)
         currentIndex = effectiveStartIndex
         retryCountForCurrentTrack = 0
         currentErrorMessage = null
 
-        val mediaItems = ordered.map { buildMediaItem(it) }
+        val mediaItems = ordered.map { t ->
+            val md = MediaMetadata.Builder()
+                .setTitle(t.title)
+                .setArtist(t.artist)
+                .setAlbumTitle(t.album)
+                .build()
+            MediaItem.Builder()
+                .setMediaId(t.id)
+                .setUri(t.streamUrl)
+                .setMediaMetadata(md)
+                .build()
+        }
         exoPlayer.setMediaItems(mediaItems, effectiveStartIndex, startPosMs.coerceAtLeast(0L))
         exoPlayer.volume = 1.0f
         exoPlayer.prepare()
@@ -930,6 +979,8 @@ class EnwavePlaybackService : Service() {
                     } else {
                         postNotification(promoteForeground = false)
                     }
+                } else if (pendingAutoPlayImmediately) {
+                    showTransientError("Tidak ada lagu berikutnya (cek koneksi internet)")
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Auto-Play background fetch failed", t)
@@ -1186,6 +1237,7 @@ class EnwavePlaybackService : Service() {
         mainHandler.removeCallbacks(progressTicker)
         mainHandler.removeCallbacks(sleepTimerTicker)
         mainHandler.removeCallbacks(pausedDismissRunnable)
+        mainHandler.removeCallbacks(clearErrorRunnable)
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         playlistTracks.clear()
@@ -1211,6 +1263,8 @@ class EnwavePlaybackService : Service() {
         mainHandler.removeCallbacks(progressTicker)
         mainHandler.removeCallbacks(sleepTimerTicker)
         mainHandler.removeCallbacks(pausedDismissRunnable)
+        mainHandler.removeCallbacks(clearErrorRunnable)
+        mainHandler.removeCallbacks(clearErrorRunnable)
         serviceScope.cancel()
         try { hardwareEq?.release() } catch (_: Throwable) {}
         hardwareEq = null

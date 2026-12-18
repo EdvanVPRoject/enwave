@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import com.enwave.music.model.AppSettings
 import com.enwave.music.model.AudioQuality
+import com.enwave.music.model.CatalogDetail
 import com.enwave.music.model.EqSettings
 import com.enwave.music.model.OfflineTrackRecord
 import com.enwave.music.model.PlayHistoryEntry
@@ -14,6 +15,7 @@ import com.enwave.music.model.PlaylistDetail
 import com.enwave.music.model.PlaylistSummary
 import com.enwave.music.model.TasteProfile
 import com.enwave.music.model.TrackItem
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -24,7 +26,7 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
 
     companion object {
         private const val DB_NAME = "enwave_native.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -115,6 +117,15 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                 score REAL NOT NULL DEFAULT 0.0,
                 play_count INTEGER NOT NULL DEFAULT 0,
                 skip_count INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS catalog_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             )
             """.trimIndent()
@@ -660,5 +671,57 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             vibeScores = vibeScores,
             penalizedTrackIds = penalizedTracks
         )
+    }
+
+    // --- Home Catalog Snapshot Cache (instant startup render) ---
+
+    @Synchronized
+    fun saveCachedCatalog(slug: String, detail: CatalogDetail) {
+        if (detail.tracks.isEmpty()) return
+        try {
+            val arr = JSONArray()
+            detail.tracks.take(24).forEach { arr.put(it.toJson()) }
+            val obj = JSONObject().apply {
+                put("slug", detail.slug)
+                put("title", detail.title)
+                put("subtitle", detail.subtitle)
+                put("localCoverResName", detail.localCoverResName)
+                put("tracks", arr)
+            }
+            val cv = ContentValues().apply {
+                put("cache_key", slug)
+                put("payload_json", obj.toString())
+                put("updated_at", System.currentTimeMillis())
+            }
+            writableDatabase.insertWithOnConflict("catalog_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        } catch (_: Throwable) {}
+    }
+
+    @Synchronized
+    fun loadCachedCatalog(slug: String): CatalogDetail? {
+        try {
+            readableDatabase.rawQuery(
+                "SELECT payload_json FROM catalog_cache WHERE cache_key = ? LIMIT 1",
+                arrayOf(slug)
+            ).use { c ->
+                if (!c.moveToFirst()) return null
+                val obj = JSONObject(c.getString(0))
+                val arr = obj.optJSONArray("tracks") ?: return null
+                val tracks = mutableListOf<TrackItem>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { TrackItem.fromJson(it)?.let(tracks::add) }
+                }
+                if (tracks.isEmpty()) return null
+                return CatalogDetail(
+                    slug = obj.optString("slug", slug),
+                    title = obj.optString("title", slug),
+                    subtitle = obj.optString("subtitle", ""),
+                    localCoverResName = obj.optString("localCoverResName", "cover_viral_id"),
+                    tracks = tracks
+                )
+            }
+        } catch (_: Throwable) {
+            return null
+        }
     }
 }

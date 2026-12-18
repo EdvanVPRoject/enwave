@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -87,7 +88,7 @@ fun SearchScreen(
             SearchFilter.ORIGINAL -> results.filter { (it.category ?: "Original") == "Original" || it.category == "Cover / Versi" }
             SearchFilter.REMIX -> results.filter { it.category == "Remix / DJ" }
             SearchFilter.LONG_MIX -> results.filter { it.category == "Mix Panjang" }
-            SearchFilter.DOWNLOADABLE -> results.filter { it.canDownload || it.downloadUrl != null }
+            SearchFilter.DOWNLOADABLE -> results.filter { com.enwave.music.data.OfflineDownloadManager.isTrackDownloadable(it) }
         }
     }
 
@@ -351,8 +352,8 @@ fun SearchScreen(
                 }
 
                 // Remaining results
-                items(filtered.drop(1), key = { "sr_${it.id}" }) { track ->
-                    val idx = filtered.indexOf(track)
+                itemsIndexed(filtered.drop(1), key = { idx, track -> "sr_${idx}_${track.id}" }) { dropIdx, track ->
+                    val idx = dropIdx + 1
                     TrackRow(
                         track = track,
                         isCurrentTrack = currentTrackId == track.id,
@@ -360,7 +361,7 @@ fun SearchScreen(
                         isFavorite = track.id in favoriteIds,
                         isDownloaded = track.id in downloadedIds,
                         downloadProgress = downloadsMap[track.id],
-                        onClick = { onPlayFromList(filtered, idx.coerceAtLeast(0)) },
+                        onClick = { onPlayFromList(filtered, idx) },
                         onFavoriteClick = { onToggleFavorite(track) },
                         onMoreClick = { onMoreTrack(track) }
                     )

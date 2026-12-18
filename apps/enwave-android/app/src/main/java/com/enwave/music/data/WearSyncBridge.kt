@@ -47,12 +47,13 @@ class WearSyncBridge(
         val cur = state.currentTrack
         val sig = "${cur?.id}|${state.isPlaying}|${state.isBuffering}|${state.currentIndex}|${state.queue.size}"
         val now = System.currentTimeMillis()
-        val shouldPush = force || sig != lastPushedSignature || (state.isPlaying && now - lastPushElapsedMs >= 3000L)
+        val trackChanged = sig != lastPushedSignature
+        val shouldPush = force || trackChanged || (state.isPlaying && now - lastPushElapsedMs >= 3000L)
         if (!shouldPush) return
 
         lastPushedSignature = sig
         lastPushElapsedMs = now
-        pushSnapshotAsync(state, includeLibrary = force || sig != lastPushedSignature)
+        pushSnapshotAsync(state, includeLibrary = force || trackChanged)
     }
 
     fun pushFullSyncNow() {
@@ -63,7 +64,7 @@ class WearSyncBridge(
     private fun pushSnapshotAsync(state: PlaybackState, includeLibrary: Boolean) {
         scope.launch {
             try {
-                val payload = buildStatePayload(state, includeLibrary = true)
+                val payload = buildStatePayload(state, includeLibrary = includeLibrary)
                 val bytes = payload.toByteArray(Charsets.UTF_8)
 
                 // 1. Persist latest snapshot via DataClient (survives watch sleep/reconnect)

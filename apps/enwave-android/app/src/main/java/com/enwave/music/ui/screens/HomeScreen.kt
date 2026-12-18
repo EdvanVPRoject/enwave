@@ -1,5 +1,6 @@
 package com.enwave.music.ui.screens
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -42,10 +44,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.enwave.music.R
 import com.enwave.music.model.CatalogDetail
 import com.enwave.music.model.PlayHistoryEntry
 import com.enwave.music.model.PlaybackState
@@ -131,32 +136,45 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = greeting,
-                        color = EnwaveColors.TextPrimary,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.ExtraBold
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_enwave_brand),
+                        contentDescription = "ENWave",
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
                     )
-                    Spacer(Modifier.height(4.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        QualityBadgeChip(label = "Audio: $qualityBadge", highlight = true)
-                        if (desktopConnected) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(EnwaveColors.Accent.copy(alpha = 0.16f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = "Desktop Aktif",
-                                    color = EnwaveColors.Emerald,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = greeting,
+                            color = EnwaveColors.TextPrimary,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            QualityBadgeChip(label = "Audio: $qualityBadge", highlight = true)
+                            if (desktopConnected) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(EnwaveColors.Accent.copy(alpha = 0.16f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "Desktop Aktif",
+                                        color = EnwaveColors.Emerald,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                             }
                         }
                     }
@@ -359,15 +377,14 @@ fun HomeScreen(
                     onAction = { onOpenCatalog("viral-id") }
                 )
             }
-            items(viralTracks.take(6), key = { "home_viral_${it.id}" }) { track ->
-                val idx = viralTracks.indexOf(track)
+            itemsIndexed(viralTracks.take(6), key = { idx, track -> "home_viral_${idx}_${track.id}" }) { idx, track ->
                 TrackRow(
                     track = track,
                     isCurrentTrack = currentTrackId == track.id,
                     isPlaying = isPlaying,
                     isFavorite = track.id in favoriteIds,
                     isDownloaded = track.id in downloadedIds,
-                    onClick = { onPlayCatalogTracks(viralTracks, idx.coerceAtLeast(0)) },
+                    onClick = { onPlayCatalogTracks(viralTracks, idx) },
                     onFavoriteClick = { onToggleFavorite(track) },
                     onMoreClick = { onMoreTrack(track) }
                 )
@@ -399,7 +416,7 @@ fun HomeScreen(
                     )
                 }
             }
-            items(homeState.radioLive.take(5), key = { "radio_${it.id}" }) { st ->
+            itemsIndexed(homeState.radioLive.take(5), key = { idx, st -> "radio_${idx}_${st.id}" }) { _, st ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

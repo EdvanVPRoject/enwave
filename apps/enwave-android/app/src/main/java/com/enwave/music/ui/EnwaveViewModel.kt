@@ -174,24 +174,72 @@ class EnwaveViewModel : ViewModel() {
     fun loadHomeData(forceRefresh: Boolean = false) {
         viewModelScope.launch {
             if (forceRefresh) api.clearCatalogCache()
-            _homeState.update { it.copy(loading = true) }
+            val hasAnyCurrent = _homeState.value.viralId?.tracks?.isNotEmpty() == true
+            if (!hasAnyCurrent) {
+                val cached = withContext(Dispatchers.IO) {
+                    HomeUiState(
+                        loading = true,
+                        viralId = db.loadCachedCatalog("viral-id"),
+                        viralGlobal = db.loadCachedCatalog("viral-global"),
+                        viralSocial = db.loadCachedCatalog("viral-social"),
+                        indieId = db.loadCachedCatalog("indie-id"),
+                        acousticChill = db.loadCachedCatalog("acoustic-chill"),
+                        radioLive = _homeState.value.radioLive
+                    )
+                }
+                if (cached.viralId != null || cached.viralGlobal != null) {
+                    _homeState.value = cached
+                } else {
+                    _homeState.update { it.copy(loading = true) }
+                }
+            } else {
+                _homeState.update { it.copy(loading = true) }
+            }
+
             val quality = _settings.value.preferredQuality
-            val viralIdJob = async(Dispatchers.IO) { api.getCatalog("viral-id", quality) }
-            val viralGlobalJob = async(Dispatchers.IO) { api.getCatalog("viral-global", quality) }
-            val viralSocialJob = async(Dispatchers.IO) { api.getCatalog("viral-social", quality) }
-            val indieIdJob = async(Dispatchers.IO) { api.getCatalog("indie-id", quality) }
-            val acousticJob = async(Dispatchers.IO) { api.getCatalog("acoustic-chill", quality) }
+            val viralIdJob = async(Dispatchers.IO) {
+                api.getCatalog("viral-id", quality).also { if (it.tracks.isNotEmpty()) db.saveCachedCatalog("viral-id", it) }
+            }
+            val viralGlobalJob = async(Dispatchers.IO) {
+                api.getCatalog("viral-global", quality).also { if (it.tracks.isNotEmpty()) db.saveCachedCatalog("viral-global", it) }
+            }
+            val viralSocialJob = async(Dispatchers.IO) {
+                api.getCatalog("viral-social", quality).also { if (it.tracks.isNotEmpty()) db.saveCachedCatalog("viral-social", it) }
+            }
+            val indieIdJob = async(Dispatchers.IO) {
+                api.getCatalog("indie-id", quality).also { if (it.tracks.isNotEmpty()) db.saveCachedCatalog("indie-id", it) }
+            }
+            val acousticJob = async(Dispatchers.IO) {
+                api.getCatalog("acoustic-chill", quality).also { if (it.tracks.isNotEmpty()) db.saveCachedCatalog("acoustic-chill", it) }
+            }
             val radioJob = async(Dispatchers.IO) { api.searchRadioFlac("") }
 
-            _homeState.value = HomeUiState(
-                loading = false,
-                viralId = viralIdJob.await(),
-                viralGlobal = viralGlobalJob.await(),
-                viralSocial = viralSocialJob.await(),
-                indieId = indieIdJob.await(),
-                acousticChill = acousticJob.await(),
-                radioLive = radioJob.await()
-            )
+            // Show Viral ID and Radio progressively as soon as ready instead of blocking on slowest request
+            val viralId = viralIdJob.await()
+            if (viralId.tracks.isNotEmpty()) {
+                _homeState.update { it.copy(viralId = viralId) }
+            }
+            val radio = radioJob.await()
+            if (radio.isNotEmpty()) {
+                _homeState.update { it.copy(radioLive = radio) }
+            }
+
+            val viralGlobal = viralGlobalJob.await()
+            val viralSocial = viralSocialJob.await()
+            val indieId = indieIdJob.await()
+            val acoustic = acousticJob.await()
+
+            _homeState.update { prev ->
+                HomeUiState(
+                    loading = false,
+                    viralId = viralId.takeIf { it.tracks.isNotEmpty() } ?: prev.viralId,
+                    viralGlobal = viralGlobal.takeIf { it.tracks.isNotEmpty() } ?: prev.viralGlobal,
+                    viralSocial = viralSocial.takeIf { it.tracks.isNotEmpty() } ?: prev.viralSocial,
+                    indieId = indieId.takeIf { it.tracks.isNotEmpty() } ?: prev.indieId,
+                    acousticChill = acoustic.takeIf { it.tracks.isNotEmpty() } ?: prev.acousticChill,
+                    radioLive = radio.ifEmpty { prev.radioLive }
+                )
+            }
         }
     }
 

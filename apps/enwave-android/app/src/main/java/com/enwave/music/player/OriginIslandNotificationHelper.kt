@@ -106,22 +106,32 @@ class OriginIslandNotificationHelper(private val context: Context) {
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0B1120")
+        }
+        c.drawRect(0f, 0f, size.toFloat(), size.toFloat(), bgPaint)
+        val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(
-                0f, 0f, size.toFloat(), size.toFloat(),
-                Color.parseColor("#0B2E1E"),
-                Color.parseColor("#09090B"),
+                32f, 34f, 160f, 158f,
+                intArrayOf(
+                    Color.parseColor("#38BDF8"),
+                    Color.parseColor("#6366F1"),
+                    Color.parseColor("#EC4899")
+                ),
+                floatArrayOf(0f, 0.55f, 1f),
                 Shader.TileMode.CLAMP
             )
         }
-        c.drawRect(0f, 0f, size.toFloat(), size.toFloat(), bgPaint)
-        val notePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#4ADE80")
-            textSize = 86f
-            textAlign = Paint.Align.CENTER
-            typeface = Typeface.DEFAULT_BOLD
+        val barW = 16f
+        val gap = 12f
+        val totalW = barW * 5f + gap * 4f
+        val startX = (size - totalW) / 2f
+        val barHeights = floatArrayOf(38f, 88f, 122f, 70f, 42f)
+        val cy = size / 2f
+        for (i in 0..4) {
+            val x = startX + i * (barW + gap)
+            val halfH = barHeights[i] / 2f
+            c.drawRoundRect(RectF(x, cy - halfH, x + barW, cy + halfH), barW / 2f, barW / 2f, wavePaint)
         }
-        val fm = notePaint.fontMetrics
-        c.drawText("♪", size / 2f, size / 2f - (fm.ascent + fm.descent) / 2f, notePaint)
         cachedDefaultArt = bmp
         return bmp
     }
@@ -467,7 +477,7 @@ class OriginIslandNotificationHelper(private val context: Context) {
                 b.setSmallIcon(Icon.createWithBitmap(circ))
                 b.setLargeIcon(rightWaveform)
             } else {
-                b.setSmallIcon(R.mipmap.ic_launcher)
+                b.setSmallIcon(R.drawable.ic_enwave_notif)
                 b.setLargeIcon(input.rawArtBitmap ?: rightWaveform)
             }
             return b.build()
@@ -492,7 +502,7 @@ class OriginIslandNotificationHelper(private val context: Context) {
         val nextPi = serviceActionPendingIntent(EnwavePlaybackService.ACTION_NEXT, 3)
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID_LEGACY)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_enwave_notif)
             .setContentTitle(input.title)
             .setContentText(
                 input.activeLine?.text?.takeIf { input.isPlaying && it.isNotBlank() }
