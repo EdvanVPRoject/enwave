@@ -15,6 +15,11 @@ import type { RecallSummary, RecallWindow } from './utils/recallLogic.ts';
 import { renderRecallViewHtml } from './views/recallView.ts';
 import { renderHomeViewHtml } from './views/homeView.ts';
 import {
+  renderPairModalHtml,
+  renderPlaylistPickerModalHtml,
+  renderSettingsModalHtml,
+} from './views/modalsView.ts';
+import {
   BoundedLruCache,
   validateLibraryBackupJson,
 } from './utils/libraryBackup.ts';
@@ -4322,119 +4327,25 @@ class EnwaveApp {
     }
 
     if (this.modal === 'playlist-picker' && this.pickerTrack) {
-      return `
-        <div class="modal-backdrop">
-          <div class="modal-card">
-            <div class="modal-head">
-              <div class="modal-title">Tambah ke Playlist</div>
-              <button class="icon-btn" data-action="close-modal">${icons.close(18)}</button>
-            </div>
-            <div style="font-size:12.5px;color:var(--text-secondary);">${esc(this.pickerTrack.title)} — ${esc(this.pickerTrack.artist)}</div>
-            <form id="create-playlist-form" style="display:flex;gap:8px;">
-              <input class="text-input" name="plName" placeholder="Buat playlist baru & langsung tambah..." style="flex:1;" />
-              <button type="submit" class="primary-btn">Buat</button>
-            </form>
-            <div style="display:flex;flex-direction:column;gap:4px;max-height:240px;overflow-y:auto;">
-              ${
-                this.playlists.length === 0
-                  ? `<div class="empty-state" style="padding:14px;">Belum ada playlist. Ketik nama di atas untuk membuat.</div>`
-                  : this.playlists
-                      .map(
-                        (pl) => `
-                      <button class="pl-item-btn" data-action="add-to-playlist" data-id="${esc(pl.id)}" style="border:1px solid var(--border);">
-                        <span class="pl-item-title">${esc(pl.name)}</span>
-                        <span class="pl-item-count">${pl.trackCount} lagu</span>
-                      </button>
-                    `,
-                      )
-                      .join('')
-              }
-            </div>
-          </div>
-        </div>
-      `;
+      return renderPlaylistPickerModalHtml({
+        pickerTrack: this.pickerTrack,
+        playlists: this.playlists,
+      });
     }
 
     if (this.modal === 'pair') {
-      return `
-        <div class="modal-backdrop">
-          <div class="modal-card">
-            <div class="modal-head">
-              <div class="modal-title">Sinkron Desktop ↔ HP Android</div>
-              <button class="icon-btn" data-action="close-modal">${icons.close(18)}</button>
-            </div>
-            ${
-              this.pairInfo
-                ? `
-                  <div class="qr-box">${this.pairInfo.qrSvg}</div>
-                  <div style="text-align:center;font-family:var(--font-mono);font-size:12.5px;color:var(--text);">${esc(this.pairInfo.connectUrl)}</div>
-                `
-                : `<div class="empty-state" style="padding:14px;">Memuat QR pairing...</div>`
-            }
-            <form id="pair-connect-form" style="display:flex;flex-direction:column;gap:10px;">
-              <label class="field-label">
-                URL Server Sinkronisasi (contoh: http://10.123.8.136:8787 atau http://127.0.0.1:8787 via USB ADB)
-                <input class="text-input" name="pairUrl" value="${esc(this.syncClient.getServerOrigin())}" />
-              </label>
-              <button type="submit" class="primary-btn">Hubungkan Server</button>
-            </form>
-          </div>
-        </div>
-      `;
+      return renderPairModalHtml({
+        pairInfo: this.pairInfo,
+        serverOrigin: this.syncClient.getServerOrigin(),
+      });
     }
 
-    return `
-      <div class="modal-backdrop">
-        <div class="modal-card">
-          <div class="modal-head">
-            <div class="modal-title">Pengaturan ENWave</div>
-            <button class="icon-btn" data-action="close-modal">${icons.close(18)}</button>
-          </div>
-          <form id="settings-form" style="display:flex;flex-direction:column;gap:12px;">
-            <label class="field-label">
-              Nama Perangkat Ini
-              <input class="text-input" name="deviceName" value="${esc(this.settings.deviceName)}" />
-            </label>
-            <label class="field-label">
-              Kualitas Audio Default
-              <select class="text-input" name="preferredQuality">
-                ${AUDIO_QUALITY_OPTIONS.map((opt) => {
-                  const curQ =
-                    this.settings.preferredQuality === 'high' ||
-                    this.settings.preferredQuality === 'standard'
-                      ? this.settings.preferredQuality
-                      : 'max';
-                  return `<option value="${opt.id}" ${curQ === opt.id ? 'selected' : ''}>${esc(opt.label)} — ${esc(opt.desc)}</option>`;
-                }).join('')}
-              </select>
-            </label>
-            <label class="field-label">
-              YouTube Data API v3 Key (Resmi)
-              <input class="text-input" type="password" name="youtubeApiKey" value="${esc(this.settings.youtubeApiKey)}" placeholder="AIza..." />
-            </label>
-            <label class="field-label">
-              Server Sinkronisasi URL
-              <input class="text-input" name="serverUrl" value="${esc(this.syncClient.getServerOrigin())}" />
-            </label>
-            <div style="font-size:11.5px;color:var(--text-muted);line-height:1.5;">
-              Shortcut Desktop: <code>Space</code> Play/Pause · <code>Ctrl+K</code> Cari · <code>←/→</code> Seek ±5s · <code>Shift+N/P</code> Next/Prev · <code>L</code> Lirik · <code>F</code> Fokus · <code>M</code> Mute.
-            </div>
-            <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
-              <div style="font-size:12px;font-weight:700;color:var(--text-primary);">Pustaka &amp; Cache Sementara</div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button type="button" class="secondary-btn" data-action="export-library-json">Ekspor JSON v1</button>
-                <button type="button" class="secondary-btn" data-action="import-library-json">Impor JSON v1</button>
-                <button type="button" class="secondary-btn" data-action="clear-temp-cache">Bersihkan Cache (${this.catalogCache.size})</button>
-              </div>
-              <div style="font-size:11px;color:var(--text-muted);">
-                Ekspor tidak menyertakan API key, token, atau path lokal. Bersihkan cache tidak menghapus unduhan offline.
-              </div>
-            </div>
-            <button type="submit" class="primary-btn">Simpan Pengaturan</button>
-          </form>
-        </div>
-      </div>
-    `;
+    return renderSettingsModalHtml({
+      settings: this.settings,
+      serverOrigin: this.syncClient.getServerOrigin(),
+      qualityOptions: AUDIO_QUALITY_OPTIONS,
+      tempCacheCount: this.catalogCache.size,
+    });
   }
 
   private render(): void {

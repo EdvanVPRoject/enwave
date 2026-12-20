@@ -294,8 +294,8 @@ fun EnwaveApp(
                     .navigationBarsPadding()
             ) {
                 val navColors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = EnwaveColors.Emerald,
-                    selectedTextColor = EnwaveColors.Emerald,
+                    selectedIconColor = EnwaveColors.StatusHighlight,
+                    selectedTextColor = EnwaveColors.StatusHighlight,
                     unselectedIconColor = EnwaveColors.TextMuted,
                     unselectedTextColor = EnwaveColors.TextMuted,
                     indicatorColor = EnwaveColors.Accent.copy(alpha = 0.14f)
@@ -379,7 +379,7 @@ fun EnwaveApp(
                 if (!actionLabel.isNullOrBlank() && onAction != null) {
                     Text(
                         text = actionLabel,
-                        color = EnwaveColors.Emerald,
+                        color = EnwaveColors.StatusHighlight,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier

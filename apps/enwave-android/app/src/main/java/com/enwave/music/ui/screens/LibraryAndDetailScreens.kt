@@ -107,7 +107,7 @@ fun LibraryScreen(
                     shape = RoundedCornerShape(20.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp), tint = EnwaveColors.Emerald)
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp), tint = EnwaveColors.StatusHighlight)
                     Spacer(Modifier.width(4.dp))
                     Text("Playlist", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
@@ -128,7 +128,7 @@ fun LibraryScreen(
                 )
                 LibrarySummaryRow(
                     icon = Icons.Rounded.DownloadDone,
-                    accent = EnwaveColors.Emerald,
+                    accent = EnwaveColors.StatusHighlight,
                     title = "Unduhan Offline",
                     subtitle = "$offlineCount lagu tersimpan",
                     onClick = onOpenDownloads
@@ -345,7 +345,7 @@ fun CatalogDetailScreen(
                             )
                             if (catalog != null && catalog.tracks.isNotEmpty()) {
                                 Spacer(Modifier.height(6.dp))
-                                Text("${catalog.tracks.size} lagu siap putar", color = EnwaveColors.Emerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text("${catalog.tracks.size} lagu siap putar", color = EnwaveColors.StatusHighlight, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }

@@ -18,9 +18,9 @@ object EnwaveColors {
     val Border = Color(0xFF242424)
     // Pure black & monochrome studio palette (WCAG AAA contrast)
     val Accent = Color(0xFFFFFFFF)
-    val AccentViolet = Color(0xFFD4D4D4)
+    val AccentSecondary = Color(0xFFD4D4D4)
     val OnAccent = Color(0xFF000000)
-    val Emerald = Color(0xFFFAFAFA)
+    val StatusHighlight = Color(0xFFFAFAFA)
     val Amber = Color(0xFFF59E0B)
     val Rose = Color(0xFFF43F5E)
     val Cyan = Color(0xFFD4D4D4)
@@ -32,7 +32,7 @@ object EnwaveColors {
 private val EnwaveColorScheme = darkColorScheme(
     primary = EnwaveColors.Accent,
     onPrimary = EnwaveColors.OnAccent,
-    secondary = EnwaveColors.AccentViolet,
+    secondary = EnwaveColors.AccentSecondary,
     onSecondary = EnwaveColors.OnAccent,
     background = EnwaveColors.Background,
     onBackground = EnwaveColors.TextPrimary,

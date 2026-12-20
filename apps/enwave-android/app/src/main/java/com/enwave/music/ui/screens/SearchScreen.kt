@@ -400,12 +400,12 @@ fun SearchScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.PlayArrow,
                                     contentDescription = null,
-                                    tint = EnwaveColors.Emerald,
+                                    tint = EnwaveColors.StatusHighlight,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
                                     text = "Putar semua hasil",
-                                    color = EnwaveColors.Emerald,
+                                    color = EnwaveColors.StatusHighlight,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )

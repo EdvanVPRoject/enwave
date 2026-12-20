@@ -62,7 +62,7 @@ import androidx.wear.compose.material.Text
 private val WearBg = Color(0xFF000000)
 private val WearSurface = Color(0xFF16161A)
 private val WearAccent = Color(0xFFFFFFFF)
-private val WearEmerald = Color(0xFFE4E4E7)
+private val WearHighlight = Color(0xFFE4E4E7)
 private val WearRose = Color(0xFFF43F5E)
 private val WearTextPrimary = Color(0xFFFAFAFA)
 private val WearTextSecondary = Color(0xFFA1A1AA)
@@ -166,7 +166,7 @@ private fun NowPlayingWatchScreen(
             )
             if (progress > 0f) {
                 drawArc(
-                    color = WearEmerald,
+                    color = WearHighlight,
                     startAngle = -90f,
                     sweepAngle = 360f * progress,
                     useCenter = false,
@@ -190,13 +190,13 @@ private fun NowPlayingWatchScreen(
                 Icon(
                     imageVector = Icons.Rounded.BluetoothConnected,
                     contentDescription = null,
-                    tint = if (state.connectedPhoneName != null) WearEmerald else WearTextSecondary,
+                    tint = if (state.connectedPhoneName != null) WearHighlight else WearTextSecondary,
                     modifier = Modifier.size(12.dp)
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
                     text = state.connectedPhoneName?.let { "ENWave · BT" } ?: "ENWave · Offline",
-                    color = if (state.connectedPhoneName != null) WearEmerald else WearTextSecondary,
+                    color = if (state.connectedPhoneName != null) WearHighlight else WearTextSecondary,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1
@@ -305,7 +305,7 @@ private fun NowPlayingWatchScreen(
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(backgroundColor = WearSurface)
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Antrean", tint = WearEmerald, modifier = Modifier.size(16.dp))
+                    Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Antrean", tint = WearHighlight, modifier = Modifier.size(16.dp))
                 }
                 Button(
                     onClick = if (state.connectedPhoneName == null) onRefresh else onOpenLibrary,
@@ -316,7 +316,7 @@ private fun NowPlayingWatchScreen(
                     Icon(
                         imageVector = if (state.connectedPhoneName == null) Icons.Rounded.Refresh else Icons.Rounded.LibraryMusic,
                         contentDescription = "Pustaka",
-                        tint = WearEmerald,
+                        tint = WearHighlight,
                         modifier = Modifier.size(16.dp)
                     )
                 }
@@ -340,7 +340,7 @@ private fun QueueWatchScreen(
             Chip(
                 onClick = onBack,
                 label = { Text("← Kembali ke Player", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
-                colors = ChipDefaults.chipColors(backgroundColor = WearSurface, contentColor = WearEmerald),
+                colors = ChipDefaults.chipColors(backgroundColor = WearSurface, contentColor = WearHighlight),
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -373,7 +373,7 @@ private fun QueueWatchScreen(
                             text = track.title,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            color = if (isCur) WearEmerald else WearTextPrimary,
+                            color = if (isCur) WearHighlight else WearTextPrimary,
                             fontSize = 13.sp,
                             fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium
                         )
@@ -410,7 +410,7 @@ private fun LibraryWatchScreen(
             Chip(
                 onClick = onBack,
                 label = { Text("← Kembali ke Player", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
-                colors = ChipDefaults.chipColors(backgroundColor = WearSurface, contentColor = WearEmerald),
+                colors = ChipDefaults.chipColors(backgroundColor = WearSurface, contentColor = WearHighlight),
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -442,7 +442,7 @@ private fun LibraryWatchScreen(
             item {
                 Text(
                     text = "Terakhir Diputar",
-                    color = WearEmerald,
+                    color = WearHighlight,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(top = 6.dp)

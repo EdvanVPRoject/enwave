@@ -145,7 +145,7 @@ fun TrackArtwork(
             Icon(
                 imageVector = Icons.Rounded.MusicNote,
                 contentDescription = null,
-                tint = EnwaveColors.Emerald.copy(alpha = 0.85f),
+                tint = EnwaveColors.StatusHighlight.copy(alpha = 0.85f),
                 modifier = Modifier.size((size.value * 0.44f).coerceIn(18f, 64f).dp)
             )
         }
@@ -200,7 +200,7 @@ fun QualityBadgeChip(
         else -> EnwaveColors.SurfaceElevated
     }
     val fg = when {
-        isLossless -> EnwaveColors.Emerald
+        isLossless -> EnwaveColors.StatusHighlight
         else -> EnwaveColors.TextSecondary
     }
     Box(
@@ -323,7 +323,7 @@ fun TrackRow(
                     Icon(
                         imageVector = if (isPlaying) Icons.Rounded.GraphicEq else Icons.Rounded.Pause,
                         contentDescription = null,
-                        tint = EnwaveColors.Emerald,
+                        tint = EnwaveColors.StatusHighlight,
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -335,7 +335,7 @@ fun TrackRow(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = track.title,
-                color = if (isCurrentTrack) EnwaveColors.Emerald else EnwaveColors.TextPrimary,
+                color = if (isCurrentTrack) EnwaveColors.StatusHighlight else EnwaveColors.TextPrimary,
                 fontSize = 15.sp,
                 fontWeight = if (isCurrentTrack) FontWeight.Bold else FontWeight.SemiBold,
                 maxLines = 1,
@@ -350,7 +350,7 @@ fun TrackRow(
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,
                         contentDescription = "Offline",
-                        tint = EnwaveColors.Emerald,
+                        tint = EnwaveColors.StatusHighlight,
                         modifier = Modifier.size(13.dp)
                     )
                 }
@@ -381,7 +381,7 @@ fun TrackRow(
                         .fillMaxWidth()
                         .height(3.dp)
                         .clip(RoundedCornerShape(2.dp)),
-                    color = EnwaveColors.Emerald,
+                    color = EnwaveColors.StatusHighlight,
                     trackColor = EnwaveColors.SurfaceHigh
                 )
             }
@@ -455,7 +455,7 @@ fun MiniPlayerBar(
                 )
                 Text(
                     text = listOfNotNull(state.playbackQuality, subLine).joinToString(" · "),
-                    color = if (state.isPlaying && !activeLyric.isNullOrBlank()) EnwaveColors.Emerald else EnwaveColors.TextSecondary,
+                    color = if (state.isPlaying && !activeLyric.isNullOrBlank()) EnwaveColors.StatusHighlight else EnwaveColors.TextSecondary,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -581,7 +581,7 @@ fun TrackActionSheet(
                     onDownloadOrDelete(); onDismiss()
                 }
             } else if (com.enwave.music.data.OfflineDownloadManager.isTrackDownloadable(track)) {
-                ActionSheetItem(Icons.Rounded.Download, "Unduh ke Download/ENWave", tint = EnwaveColors.Emerald) {
+                ActionSheetItem(Icons.Rounded.Download, "Unduh ke Download/ENWave", tint = EnwaveColors.StatusHighlight) {
                     onDownloadOrDelete(); onDismiss()
                 }
             }
@@ -766,14 +766,14 @@ fun SettingsDialog(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         q.label,
-                                        color = if (selected) EnwaveColors.Emerald else EnwaveColors.TextPrimary,
+                                        color = if (selected) EnwaveColors.StatusHighlight else EnwaveColors.TextPrimary,
                                         fontWeight = FontWeight.SemiBold,
                                         fontSize = 14.sp
                                     )
                                     Text(q.subtitle, color = EnwaveColors.TextSecondary, fontSize = 11.sp)
                                 }
                                 if (selected) {
-                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = EnwaveColors.Emerald, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = EnwaveColors.StatusHighlight, modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -820,10 +820,10 @@ fun SettingsDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Rounded.Devices, contentDescription = null, tint = if (remoteSync.connected) EnwaveColors.Emerald else EnwaveColors.TextSecondary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Devices, contentDescription = null, tint = if (remoteSync.connected) EnwaveColors.StatusHighlight else EnwaveColors.TextSecondary, modifier = Modifier.size(18.dp))
                         Text(
                             if (remoteSync.connected) "Terhubung ke Desktop" else "Sinkronisasi Desktop (LAN)",
-                            color = if (remoteSync.connected) EnwaveColors.Emerald else EnwaveColors.TextPrimary,
+                            color = if (remoteSync.connected) EnwaveColors.StatusHighlight else EnwaveColors.TextPrimary,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 14.sp
                         )
@@ -859,7 +859,7 @@ fun SettingsDialog(
                                 Text(dev.name, color = EnwaveColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                 Text(
                                     if (isActive) "Aktif" else "Pindahkan",
-                                    color = if (isActive) EnwaveColors.Emerald else EnwaveColors.TextSecondary,
+                                    color = if (isActive) EnwaveColors.StatusHighlight else EnwaveColors.TextSecondary,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -992,7 +992,7 @@ fun SettingsDialog(
                         modifier = Modifier.fillMaxWidth(),
                         border = androidx.compose.foundation.BorderStroke(1.dp, EnwaveColors.Border)
                     ) {
-                        Icon(Icons.Rounded.BatteryChargingFull, contentDescription = null, tint = EnwaveColors.Emerald, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.BatteryChargingFull, contentDescription = null, tint = EnwaveColors.StatusHighlight, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Izin Latar Belakang (Baterai)", color = EnwaveColors.TextPrimary, fontSize = 13.sp)
                     }

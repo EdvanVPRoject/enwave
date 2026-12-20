@@ -1005,7 +1005,7 @@ private fun ClassicModeBody(
                             Icon(
                                 imageVector = Icons.Rounded.CheckCircle,
                                 contentDescription = "Tersimpan Offline",
-                                tint = EnwaveColors.Emerald,
+                                tint = EnwaveColors.StatusHighlight,
                                 modifier = Modifier.padding(horizontal = 8.dp).size(20.dp)
                             )
                         } else if (com.enwave.music.data.OfflineDownloadManager.isTrackDownloadable(track)) {
