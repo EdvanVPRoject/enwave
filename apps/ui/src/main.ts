@@ -1,6 +1,25 @@
 import './styles.css';
+import { ListeningTracker, type EndReason } from './utils/listening.ts';
+import type { StreamInfo } from './services/syncClient.ts';
 import { WebAudioPlayerEngine } from './audio/playerEngine.ts';
-import { SyncClient } from './services/syncClient.ts';
+import {
+  playbackQuality,
+  clampCrossfadeSec,
+  formatDeviceOutputReadout,
+  formatStreamSpecReadout,
+  type InspectedAudioFormat,
+  normalizeOutputPresetKey,
+  planCrossfadeTransition,
+} from './utils/audioProcessing.ts';
+import type { RecallSummary, RecallWindow } from './utils/recallLogic.ts';
+import { renderRecallViewHtml } from './views/recallView.ts';
+import { renderHomeViewHtml } from './views/homeView.ts';
+import {
+  BoundedLruCache,
+  validateLibraryBackupJson,
+} from './utils/libraryBackup.ts';
+import { filterOfflineLibraryTracks } from './controllers/playbackQueueController.ts';
+import { SyncClient, type RankedRecommendationItem } from './services/syncClient.ts';
 import { icons } from './ui/icons.ts';
 import type {
   AppSettings,
@@ -12,11 +31,14 @@ import type {
   PlayHistoryEntry,
   PlaylistDetail,
   PlaylistSummary,
+  RecommendationMode,
   SyncState,
   TrackItem,
 } from './types.ts';
 import {
+  canAppendAutoPlayForState,
   cycleRepeatMode,
+  cycleShuffleMode,
   EQ_BAND_FREQS,
   EQ_PRESETS,
   findActiveLyricIndex,
@@ -24,8 +46,27 @@ import {
   formatDuration,
   formatRelativeTime,
   getActiveWordIndex,
+  getHonestAudioLabel,
+  getTransitionDurationMs,
   interpolatePositionMs,
+  isFlowAvailableForEntries,
+  isLongMixTrack,
+  isPreviewTrack,
+  isRemixTrack,
+  normalizeNowPlayingMode,
   parseLrcLyrics,
+  prepareRestoredDesktopSession,
+  resolvePlaybackUrl,
+  resolveLyricsDisplayState,
+  sanitizeTrackDisplaySafe,
+  separatePlayableSearchTracks,
+  SessionSaveThrottler,
+  shouldCollapseRightPanelInitially,
+  shuffleModeLabel,
+  type AlgorithmicSessionKind,
+  type NowPlayingMode,
+  type SavedDesktopSession,
+  type SessionSaveReason,
 } from './utils/syncLogic.ts';
 
 type MainView =
@@ -36,7 +77,8 @@ type MainView =
   | 'downloads'
   | 'favorites'
   | 'playlist-detail'
-  | 'catalog';
+  | 'catalog'
+  | 'recall';
 type LibrarySubTab = 'playlists' | 'downloads' | 'favorites' | 'recent';
 type RightPanelTab = 'upnext' | 'lyrics' | 'eq';
 type SearchFilter = 'all' | 'original' | 'remix' | 'mix' | 'downloadable';
@@ -50,13 +92,39 @@ interface NavSnapshot {
 }
 
 const STORAGE_CROSSFADE = 'enwave_crossfade';
+const STORAGE_CROSSFADE_SEC = 'enwave_crossfade_sec';
+const STORAGE_EQ_BY_OUTPUT = 'enwave_eq_by_output_v1';
+const STORAGE_NORMALIZE = 'enwave_volume_normalize';
 const STORAGE_AUTOPLAY = 'enwave_autoplay';
+const STORAGE_REC_MODE = 'enwave_rec_mode';
+const STORAGE_RIGHT_COLLAPSED = 'enwave_right_collapsed';
+const STORAGE_ONBOARDING_DISMISSED = 'enwave_onboarding_dismissed';
+const STORAGE_ONBOARDING_ARTISTS = 'enwave_onboarding_artists';
 const STORAGE_RECENT_SEARCHES = 'enwave_recent_searches';
 const STORAGE_LYRIC_OFFSETS = 'enwave_lyric_offsets';
+const STORAGE_SAVED_SESSION = 'enwave_saved_session_v1';
+const STORAGE_NOW_PLAYING_MODE = 'enwave_now_playing_mode';
+
+function loadSavedRecommendationMode(): RecommendationMode {
+  const v = localStorage.getItem(STORAGE_REC_MODE);
+  if (v === 'similar' || v === 'balanced' || v === 'explore') return v;
+  return 'balanced';
+}
+
+function loadOnboardingArtists(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_ONBOARDING_ARTISTS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 const AUDIO_QUALITY_OPTIONS: { id: 'max' | 'high' | 'standard'; label: string; desc: string }[] = [
-  { id: 'max', label: 'Maksimal', desc: 'FLAC Lossless / Bitrate tertinggi' },
-  { id: 'high', label: 'Tinggi', desc: '320 kbps cepat & jernih' },
+  { id: 'max', label: 'Maksimal', desc: 'Prioritas FLAC Lossless & mutu tertinggi' },
+  { id: 'high', label: 'Tinggi', desc: 'Streaming cepat & jernih' },
   { id: 'standard', label: 'Hemat Data', desc: 'Stream ringan untuk jaringan seluler' },
 ];
 
@@ -95,79 +163,19 @@ function getGreeting(): string {
 }
 
 function sanitizeTrackDisplay(track: TrackItem): TrackItem {
-  let title = track.title
-    .trim()
-    .replace(/^(?:yt5s\.com|yt5s\.io|y2mate\.com|ssstik\.io|mp3juices|savefrom\.net|snaptik)\s*-\s*/i, '')
-    .replace(/\s*[\[(]\s*(?:128|192|256|320)\s*kbps\s*[\])]/gi, '')
-    .trim();
-  let artist = track.artist.trim();
-  const isJunkArtist =
-    !artist ||
-    artist.includes('@') ||
-    /\.(com|net|id)\b/i.test(artist) ||
-    artist.toLowerCase() === 'audius artist' ||
-    artist.toLowerCase() === 'unknown';
-
-  const sep = title.includes(' – ')
-    ? ' – '
-    : title.includes(' — ')
-      ? ' — '
-      : title.includes(' - ')
-        ? ' - '
-        : title.includes(' -')
-          ? ' -'
-          : null;
-  if (sep) {
-    const idx = title.indexOf(sep);
-    const left = title.slice(0, idx).trim();
-    const right = title.slice(idx + sep.length).trim();
-    const leftIsNum = /^\d+\.?$/.test(left);
-    const lowLeft = left.toLowerCase();
-    const lowArt = artist.toLowerCase();
-    const unrelatedAudiusUploader =
-      track.source === 'audius' &&
-      lowLeft.length >= 2 &&
-      !lowArt.includes(lowLeft) &&
-      !lowLeft.includes(lowArt);
-    if (!leftIsNum && left && right && left.length <= 42 && (isJunkArtist || unrelatedAudiusUploader)) {
-      artist = left;
-      title = right;
-    }
-  }
-  if (title === track.title && artist === track.artist) return track;
-  return { ...track, title, artist };
+  return sanitizeTrackDisplaySafe(track);
 }
 
-function getCategoryLabel(track: TrackItem): string {
-  if (track.source === 'offline') return 'Offline HD';
-  if (track.source === 'radio_flac') return 'Radio FLAC';
-  if (track.source === 'archive_flac') return track.fileExt === 'mp3' ? 'Archive MP3' : 'FLAC Lossless';
-  if (track.source === 'audius') return '320 kbps';
-  if (track.category && track.category !== 'Original') return track.category;
-  return 'Audio';
+function getCategoryLabel(track: TrackItem, isOffline = false): string {
+  return getHonestAudioLabel(track, isOffline);
 }
 
 function isRemixOrMix(track: TrackItem): boolean {
-  const cat = (track.category ?? '').toLowerCase();
-  const title = track.title.toLowerCase();
-  return (
-    cat.includes('remix') ||
-    cat.includes('dj') ||
-    cat.includes('mix') ||
-    cat.includes('playlist') ||
-    /\b(dj|remix|jedag|jedug|slowed|reverb|speed up|sped up|nonstop|full bass|tiktok|fyp|mixtape|compilation)\b/.test(
-      title,
-    )
-  );
+  return isRemixTrack(track) || isLongMixTrack(track);
 }
 
 function isLongMix(track: TrackItem): boolean {
-  const cat = (track.category ?? '').toLowerCase();
-  return (
-    cat.includes('mix') ||
-    cat.includes('playlist') ||
-    (track.durationMs != null && track.durationMs >= 15 * 60 * 1000)
-  );
+  return isLongMixTrack(track);
 }
 
 function isCompilationQuery(q: string): boolean {
@@ -221,21 +229,38 @@ class EnwaveApp {
   private activeDownloads = new Map<string, DownloadProgressEvent>();
   private trackRegistry = new Map<string, TrackItem>();
 
-  // Search State
+  // Search State (Progressive: instant local hits + abortable network fetch)
   private searchQuery = '';
   private searchResults: TrackItem[] = [];
   private searchFilter: SearchFilter = 'all';
   private searchLoading = false;
   private searchError = '';
+  private searchGeneration = 0;
+  private searchAbortController: AbortController | null = null;
   private recentSearches: string[] = loadRecentSearches();
 
-  // Catalog & Smart Auto-Play Caches
-  private catalogCache = new Map<string, CatalogDetail>();
+  // Catalog & Smart Auto-Play Caches (B6 bounded LRU temporary cache, never touches offline downloads)
+  private catalogCache = new BoundedLruCache<CatalogDetail>(24);
   private activeCatalogSlug = '';
   private activeCatalogDetail: CatalogDetail | null = null;
   private catalogLoading = false;
   private autoPlayQueue: TrackItem[] = [];
+  private autoPlayReasons = new Map<string, string>();
   private autoPlaySeedTrackId: string | null = null;
+  private autoPlayGeneration = 0;
+  private recommendationMode: RecommendationMode = loadSavedRecommendationMode();
+  private rightPanelCollapsed = shouldCollapseRightPanelInitially(
+    localStorage.getItem(STORAGE_RIGHT_COLLAPSED),
+    false,
+    0,
+  );
+  private onboardingDismissed = localStorage.getItem(STORAGE_ONBOARDING_DISMISSED) === 'true';
+  private onboardingExpanded = false;
+  private onboardingArtists: string[] = loadOnboardingArtists();
+  private onboardingDraft = new Set<string>(this.onboardingArtists);
+  private homeForYouCandidates: TrackItem[] = [];
+  private homeDiscoverCandidates: TrackItem[] = [];
+  private lastClearedManualTracks: TrackItem[] = [];
 
   // Navigation & UI State
   private view: MainView = 'home';
@@ -248,12 +273,15 @@ class EnwaveApp {
   private mobilePlayerOpen = false;
   private wasMobilePlayerOpen = false;
   private wasMiniPlayerVisible = false;
-  private wasModalType: 'none' | 'settings' | 'pair' | 'playlist-picker' | 'lyrics-fullscreen' = 'none';
+  private wasModalType: 'none' | 'settings' | 'pair' | 'playlist-picker' | 'lyrics-fullscreen' | 'focus-player' = 'none';
   private wasSheetOpen = false;
   private mobilePlayerSection: 'lyrics' | 'upnext' | 'eq' = 'lyrics';
+  private nowPlayingMode: NowPlayingMode = normalizeNowPlayingMode(
+    localStorage.getItem(STORAGE_NOW_PLAYING_MODE),
+  );
 
   // Modals & Action Sheet
-  private modal: 'none' | 'settings' | 'pair' | 'playlist-picker' | 'lyrics-fullscreen' = 'none';
+  private modal: 'none' | 'settings' | 'pair' | 'playlist-picker' | 'lyrics-fullscreen' | 'focus-player' = 'none';
   private pickerTrack: TrackItem | null = null;
   private sheetTrack: TrackItem | null = null;
   private sheetContext: { removableFromPlaylist?: boolean; offlineRecord?: boolean } = {};
@@ -266,6 +294,8 @@ class EnwaveApp {
 
   // Lyrics & Playback Timing
   private currentLyricsTrackId: string | null = null;
+  private lyricsLoading = false;
+  private lyricsManualScroll = false;
   private lyricLines: LyricLine[] = [];
   private plainLyrics = '';
   private activeLyricIdx = -1;
@@ -277,21 +307,49 @@ class EnwaveApp {
   private liveRafId: number | null = null;
   private wasMyOutput = true;
 
-  // Features: Crossfade, Auto-Play, Sleep Timer
-  private crossfadeEnabled = localStorage.getItem(STORAGE_CROSSFADE) !== 'false';
+  // Features: Crossfade (0–12s, default 0s = gapless), Volume Normalization, Auto-Play, Sleep Timer
+  private crossfadeSec = (() => {
+    const raw = localStorage.getItem(STORAGE_CROSSFADE_SEC);
+    if (raw !== null) return clampCrossfadeSec(Number(raw));
+    return localStorage.getItem(STORAGE_CROSSFADE) === 'true' ? 3 : 0;
+  })();
+  private volumeNormalizationEnabled = localStorage.getItem(STORAGE_NORMALIZE) === 'true';
+  private readonly listening = new ListeningTracker();
+  private nextEndReason: EndReason = 'replaced';
+  private committedDeckId: string | null = null;
+  private streamInfo: StreamInfo | null = null;
+  private mediaDurationMs: number | null = null;
+  private handoffProbe: { id: string; cancel: () => void } | null = null;
+  private inspectedTrackFormat: InspectedAudioFormat | null = null;
+  private inspectedTrackId: string | null = null;
+  private recallWindow: RecallWindow = 'days30';
+  private recallSummary: RecallSummary | null = null;
+  private recallLoading = false;
   private autoPlayEnabled = localStorage.getItem(STORAGE_AUTOPLAY) !== 'false';
+  private sessionAutoPlayOverride = false;
+  private activeSessionKind: AlgorithmicSessionKind = 'standard';
+  private activeSessionSeedArtist = '';
+  private candidatesExhausted = false;
   private sleepTimerMode: SleepTimerMode = 'off';
   private sleepTimerEndEpochMs = 0;
   private toastMessage = '';
+  private toastAction: { label: string; handler: () => void } | null = null;
   private toastTimer: number | null = null;
   private lastSyncedTrackId: string | null = null;
   private lastSentQueueSignature = '';
+  private sessionThrottler = new SessionSaveThrottler(10_000);
+  private restoredSessionWarning: string | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
 
     this.syncClient = new SyncClient({
       onState: (state) => this.handleStateSync(state),
+      onStreamInfo: (info) => {
+        if (info.trackId !== this.syncState.currentTrack?.id || !this.wasMyOutput || this.offlineIds.has(info.trackId)) return;
+        this.streamInfo = info;
+        this.render();
+      },
       onDownloadProgress: (ev) => this.handleDownloadProgress(ev),
       onConnectionChange: (ok) => {
         this.connected = ok;
@@ -300,42 +358,39 @@ class EnwaveApp {
     });
 
     this.player = new WebAudioPlayerEngine({
+      onSeek: (position) => this.listening.reanchor(position, performance.now()),
       onTimeUpdate: (posMs, durMs) => {
+        if (!this.wasMyOutput || !this.syncState.currentTrack) return;
+        const mediaDuration = this.player.mediaDurationMs();
+        if (mediaDuration && !this.mediaDurationMs) {
+          this.mediaDurationMs = mediaDuration;
+          if (this.streamInfo?.totalBytes) this.render();
+        }
+        if (this.syncState.isPlaying) this.listening.progress(posMs, durMs, performance.now());
         this.lastKnownPositionMs = posMs;
         if (durMs && durMs > 0) this.lastKnownDurationMs = durMs;
         this.updateLiveTimeDom();
+        if (this.syncState.isPlaying) {
+          this.persistSessionLocally('periodic');
+        }
       },
       onEnded: () => void this.handleTrackEnded(),
-      onError: (msg) => this.showToast(msg),
+      onError: (msg) => {
+        this.finishListening('failed');
+        this.showToast(msg);
+      },
       onRemotePlayPause: (playing, posMs) => {
         this.syncClient.send({
           type: 'TOGGLE_PLAY',
           payload: { isPlaying: playing, positionMs: posMs },
         });
       },
-      onRemoteNext: () => {
-        if (this.syncState.queue.length === 0 && this.autoPlayEnabled && this.autoPlayQueue.length > 0) {
-          const next = this.autoPlayQueue.shift()!;
-          this.trackRegistry.set(next.id, next);
-          void this.playTrack(next);
-        } else {
-          this.syncClient.send({ type: 'NEXT_TRACK' });
-        }
-      },
+      onRemoteNext: () => this.advanceTrack('skipped'),
       onRemotePrev: (posMs) => this.handlePrevTrack(posMs),
       onRemoteSeek: (posMs) => this.syncClient.send({ type: 'SEEK', payload: { positionMs: posMs } }),
       onNativeAutoSwitched: (dir) => {
-        if (dir === 'next') {
-          if (this.syncState.queue.length === 0 && this.autoPlayEnabled && this.autoPlayQueue.length > 0) {
-            const next = this.autoPlayQueue.shift()!;
-            this.trackRegistry.set(next.id, next);
-            void this.playTrack(next);
-          } else {
-            this.syncClient.send({ type: 'NEXT_TRACK' });
-          }
-        } else {
-          this.handlePrevTrack(0);
-        }
+        if (dir === 'next') this.advanceTrack('completed');
+        else this.handlePrevTrack(0);
       },
       onSleepExpired: () => {
         this.sleepTimerMode = 'off';
@@ -355,8 +410,34 @@ class EnwaveApp {
         }
         this.render();
       },
+      getNextTrackForCrossfade: () => {
+        if (this.syncState.repeatMode === 'one' || this.syncState.pendingHandoff) return null;
+        const nextTrack =
+          this.syncState.queue[0] ??
+          (this.effectiveAutoPlay ? this.autoPlayQueue[0] : null) ??
+          null;
+        if (!nextTrack || nextTrack.source === 'youtube' || nextTrack.isLive) return null;
+        const origin = this.syncClient.getServerOrigin().replace(/\/$/, '');
+        const url = resolvePlaybackUrl(nextTrack, origin, this.offlineIds);
+        return { track: nextTrack, url };
+      },
+      isSleepEndOfTrackActive: () => this.sleepTimerMode === 'end_of_track',
+      onDualSourceCrossfadeCommitted: (nextTrack) => {
+        // Strictly ONE queue transition without restarting the already-playing crossfaded deck
+        this.finishListening('completed');
+        this.committedDeckId = nextTrack.id;
+        const positionMs = this.player.getCurrentPositionMs();
+        if (this.syncState.queue[0]?.id === nextTrack.id) {
+          this.syncClient.send({ type: 'CROSSFADE_NEXT', payload: { trackId: nextTrack.id, positionMs } });
+        } else if (this.autoPlayQueue[0]?.id === nextTrack.id) {
+          const track = this.autoPlayQueue.shift()!;
+          this.syncClient.send({ type: 'PLAY_TRACK', payload: { track, positionMs, origin: 'autoplay', context: this.sessionContext() } });
+        }
+        this.render();
+      },
     });
-    this.player.setCrossfadeEnabled(this.crossfadeEnabled);
+    this.player.setCrossfadeSec(this.crossfadeSec);
+    this.player.setVolumeNormalizationEnabled(this.volumeNormalizationEnabled);
 
     this.bindGlobalEvents();
     this.startTimers();
@@ -365,18 +446,132 @@ class EnwaveApp {
   }
 
   private async bootstrap(): Promise<void> {
+    await this.refreshDownloads();
+    this.hydrateLocalSavedSessionPaused();
     this.syncClient.connect();
     await Promise.all([
       this.refreshSettings(),
-      this.refreshDownloads(),
       this.refreshFavorites(),
       this.refreshPlaylists(),
       this.refreshHistory(),
       this.loadRadioStations(),
     ]);
     this.render();
-    // Pre-warm primary viral catalog silently so tapping "Viral Indonesia" feels instant
-    void this.prefetchCatalog('viral-id');
+    // Pre-warm primary catalogs independently & compute personalized home sections
+    void Promise.all([
+      this.prefetchCatalog('viral-id'),
+      this.prefetchCatalog('indie-id'),
+    ]).then(() => {
+      void this.refreshPersonalizedHome();
+    });
+  }
+
+  private hydrateLocalSavedSessionPaused(): void {
+    if (this.syncState.currentTrack) return;
+    try {
+      const raw = localStorage.getItem(STORAGE_SAVED_SESSION);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as SavedDesktopSession;
+      const normalized = prepareRestoredDesktopSession(parsed, {
+        offlineTrackAvailable: (tr) => tr.source !== 'offline' || this.offlineIds.has(tr.id),
+      });
+      if (!normalized) return;
+      const s = normalized.session;
+      this.syncState = {
+        ...this.syncState,
+        currentTrack: sanitizeTrackDisplay(s.currentTrack),
+        isPlaying: false, // A2: Always paused after reload/restart
+        positionMs: s.positionMs,
+        updatedAtEpochMs: s.updatedAtEpochMs,
+        repeatMode: s.repeatMode,
+        shuffle: s.shuffle,
+        queueEntries: s.queueEntries,
+        queue: s.queueEntries.map((e) => e.track),
+      };
+      this.lastKnownPositionMs = s.positionMs;
+      this.lastKnownDurationMs = s.durationMs || s.currentTrack.durationMs || 0;
+      // The UI is hydrated, but the actual media must still load on first sync.
+      this.lastSyncedTrackId = null;
+      this.trackRegistry.set(s.currentTrack.id, s.currentTrack);
+      this.registerTracks(this.syncState.queue);
+      if (normalized.warningMessage) {
+        this.restoredSessionWarning = normalized.warningMessage;
+      }
+    } catch {
+      // ignore corrupt local session snapshot
+    }
+  }
+
+  private persistSessionLocally(reason: SessionSaveReason, completed = false): void {
+    const cur = this.syncState.currentTrack;
+    if (!cur || !this.wasMyOutput) return;
+    const nowMs = Date.now();
+    if (!this.sessionThrottler.shouldSave(reason, this.syncState.isPlaying, nowMs)) return;
+    this.sessionThrottler.markSaved(nowMs);
+    const dur = this.lastKnownDurationMs || cur.durationMs || 0;
+    const pos = cur.isLive ? 0 : Math.max(0, Math.round(this.lastKnownPositionMs));
+    const entries =
+      this.syncState.queueEntries && this.syncState.queueEntries.length > 0
+        ? this.syncState.queueEntries
+        : this.syncState.queue.map((t, i) => ({
+            queueEntryId: `qe-local-${i + 1}`,
+            track: t,
+            origin: 'manual' as const,
+          }));
+    const snap: SavedDesktopSession = {
+      schemaVersion: 1,
+      currentTrack: cur,
+      positionMs: pos,
+      durationMs: dur,
+      queueEntries: entries,
+      repeatMode: this.syncState.repeatMode ?? 'off',
+      shuffle: Boolean(this.syncState.shuffle),
+      shuffleMode: this.syncState.shuffleMode ?? (this.syncState.shuffle ? 'standard' : 'off'),
+      recommendationMode: this.recommendationMode,
+      autoPlayEnabled: this.autoPlayEnabled,
+      sessionKind: this.activeSessionKind,
+      sessionSeedLabel: this.activeSessionSeedArtist || null,
+      completed,
+      updatedAtEpochMs: nowMs,
+    };
+    try {
+      localStorage.setItem(STORAGE_SAVED_SESSION, JSON.stringify(snap));
+    } catch {
+      // ignore storage quota errors
+    }
+    if (reason !== 'periodic' || this.connected) {
+      void this.syncClient.savePlaybackSession(snap);
+    }
+  }
+
+  private async refreshPersonalizedHome(): Promise<void> {
+    const seed =
+      this.syncState.currentTrack ||
+      this.historyEntries[0]?.track ||
+      this.favorites[0] ||
+      this.catalogCache.get('viral-id')?.tracks[0] ||
+      this.catalogCache.get('indie-id')?.tracks[0] ||
+      null;
+    if (!seed) return;
+    try {
+      const [forYouRes, discoverRes] = await Promise.all([
+        this.syncClient.getRecommendationsDetailed(seed, [], 'balanced'),
+        this.syncClient.getRecommendationsDetailed(seed, [], 'explore'),
+      ]);
+      const forYou = forYouRes.map((r) => r.track);
+      const discover = discoverRes.map((r) => r.track);
+      if (forYou.length > 0) {
+        this.homeForYouCandidates = forYou;
+        this.registerTracks(forYou);
+      }
+      if (discover.length > 0) {
+        this.homeDiscoverCandidates = discover;
+        this.registerTracks(discover);
+      }
+      if (this.view === 'home') this.render();
+    } catch {
+      // keep existing sections silently
+    }
   }
 
   private async prefetchCatalog(slug: string): Promise<void> {
@@ -487,11 +682,21 @@ class EnwaveApp {
       return 'CONSUMED';
     }
     if (this.modal !== 'none') {
+      if (this.modal === 'focus-player' || this.modal === 'lyrics-fullscreen') {
+        this.nowPlayingMode = 'classic';
+        localStorage.setItem(STORAGE_NOW_PLAYING_MODE, 'classic');
+      }
       this.modal = 'none';
       this.render();
       return 'CONSUMED';
     }
     if (this.mobilePlayerOpen) {
+      if (this.nowPlayingMode === 'focus') {
+        this.nowPlayingMode = 'classic';
+        localStorage.setItem(STORAGE_NOW_PLAYING_MODE, 'classic');
+        this.render();
+        return 'CONSUMED';
+      }
       this.mobilePlayerOpen = false;
       this.render();
       return 'CONSUMED';
@@ -622,7 +827,27 @@ class EnwaveApp {
     }
   }
 
+  private togglePlayback(): void {
+    if (!this.syncState.currentTrack) return;
+    const position = this.wasMyOutput && this.syncState.isPlaying
+      ? this.player.getCurrentPositionMs() : this.lastKnownPositionMs;
+    this.syncClient.send({
+      type: 'TOGGLE_PLAY',
+      payload: { isPlaying: !this.syncState.isPlaying, positionMs: Math.max(0, Math.round(position)) },
+    });
+  }
+
+  private advanceTrack(reason: 'completed' | 'skipped'): void {
+    if (reason === 'completed') this.finishListening(reason);
+    else this.nextEndReason = reason;
+    const next = this.wasMyOutput && !this.syncState.queue.length && this.effectiveAutoPlay
+      ? this.autoPlayQueue.shift() : undefined;
+    if (next) void this.playTrack(next, 'autoplay');
+    else this.syncClient.send({ type: 'NEXT_TRACK' });
+  }
+
   private handlePrevTrack(posMs: number): void {
+    if (posMs <= 3500) this.nextEndReason = 'skipped';
     if (
       posMs <= 4000 &&
       (this.syncState.historyStack?.length ?? 0) === 0 &&
@@ -686,13 +911,97 @@ class EnwaveApp {
     }
   }
 
+  private get effectiveAutoPlay(): boolean {
+    return this.autoPlayEnabled || this.sessionAutoPlayOverride;
+  }
+
+  private sessionContext() {
+    return { kind: this.activeSessionKind, seed: this.activeSessionSeedArtist || null, mode: this.recommendationMode };
+  }
+
+  private resetRadio(): void {
+    this.activeSessionKind = 'standard';
+    this.activeSessionSeedArtist = '';
+    this.sessionAutoPlayOverride = false;
+    this.invalidateAutoPlay(true);
+  }
+
+  private resetListening(enabled: boolean): void {
+    this.listening.clear();
+    const t = this.syncState.currentTrack;
+    if (enabled && t && this.wasMyOutput) {
+      this.listening.start(t, this.syncState.currentOrigin ?? 'manual', this.lastKnownPositionMs, performance.now());
+    }
+  }
+
+  private finishListening(reason: EndReason): void {
+    this.nextEndReason = 'replaced';
+    const event = this.listening.finish(reason, Date.now());
+    if (!event || this.recallSummary?.recordingEnabled === false) return;
+    void this.syncClient.recordListeningSession(event).then(() => {
+      if (this.view === 'recall') void this.refreshRecall(this.recallWindow);
+    }).catch(() => this.showToast('Sesi dengar belum tersimpan.'));
+  }
+
+  private prepareHandoff(state: SyncState): void {
+    const pending = state.pendingHandoff;
+    if (pending?.handoffId === this.handoffProbe?.id) return;
+    this.handoffProbe?.cancel();
+    this.handoffProbe = null;
+    if (!pending || pending.targetDeviceId !== this.syncClient.deviceId) return;
+    const track = state.currentTrack;
+    const handoffId = pending.handoffId;
+    const probe = new Audio();
+    const cancel = () => {
+      probe.oncanplay = probe.onerror = null;
+      probe.removeAttribute('src');
+      probe.load();
+    };
+    this.handoffProbe = { id: handoffId, cancel };
+    const finish = (ok: boolean) => {
+      if (this.syncState.pendingHandoff?.handoffId !== handoffId) return;
+      cancel();
+      this.syncClient.send(ok ? {
+        type: 'COMMIT_HANDOFF',
+        payload: { handoffId, targetDeviceId: this.syncClient.deviceId, positionMs: pending.positionMs },
+      } : {
+        type: 'ABORT_HANDOFF', payload: { handoffId, reason: 'Sumber audio tidak tersedia di tujuan' },
+      });
+    };
+    if (!track || track.source === 'youtube') return finish(false);
+    probe.preload = 'auto';
+    probe.oncanplay = () => finish(true);
+    probe.onerror = () => finish(false);
+    probe.src = resolvePlaybackUrl(track, this.syncClient.getServerOrigin(), this.offlineIds);
+    probe.load();
+    if (!track.isLive) probe.currentTime = pending.positionMs / 1000;
+  }
+
   private handleStateSync(state: SyncState): void {
+    const previous = this.syncState;
+    const freshPlayback = previous.playbackRevision !== undefined &&
+      state.playbackRevision !== previous.playbackRevision;
+    const committed = this.committedDeckId != null && this.committedDeckId === state.currentTrack?.id;
+    this.committedDeckId = null;
     const prevTrackId = this.lastSyncedTrackId;
     if (state.currentTrack) {
       state.currentTrack = sanitizeTrackDisplay(state.currentTrack);
     }
     state.queue = state.queue.map(sanitizeTrackDisplay);
+    if (state.queueEntries) {
+      state.queueEntries = state.queueEntries.map((entry) => ({
+        ...entry,
+        track: sanitizeTrackDisplay(entry.track),
+      }));
+    }
     this.syncState = state;
+    this.prepareHandoff(state);
+    if (state.handoffStatusMessage && state.handoffStatusMessage !== previous.handoffStatusMessage) {
+      this.showToast(state.handoffStatusMessage);
+    } else if (previous.pendingHandoff && !state.pendingHandoff &&
+      state.activeOutputDeviceId === previous.pendingHandoff.targetDeviceId) {
+      this.showToast('Pemutaran berhasil dipindahkan.');
+    }
     if (state.currentTrack) {
       this.trackRegistry.set(state.currentTrack.id, state.currentTrack);
     }
@@ -701,7 +1010,24 @@ class EnwaveApp {
     const isMyOutput =
       !state.activeOutputDeviceId || state.activeOutputDeviceId === this.syncClient.deviceId;
     const becameMyOutput = !this.wasMyOutput && isMyOutput;
+    const lostMyOutput = this.wasMyOutput && !isMyOutput;
+    const changed = prevTrackId !== (state.currentTrack?.id ?? null) || freshPlayback;
+    if (changed || lostMyOutput || (!state.isPlaying && state.positionMs === 0 && previous.isPlaying)) {
+      this.finishListening(lostMyOutput ? 'stopped' : this.nextEndReason);
+    }
     this.wasMyOutput = isMyOutput;
+    if (state.sessionKind && (changed || becameMyOutput || previous.sessionKind !== state.sessionKind)) {
+      const kind = state.sessionKind;
+      this.activeSessionKind = kind === 'artist_radio' || kind === 'track_radio' || kind === 'wave' ? kind : 'standard';
+      this.activeSessionSeedArtist = state.sessionSeedLabel || '';
+      this.sessionAutoPlayOverride = this.activeSessionKind !== 'standard';
+      if (state.recommendationMode && (becameMyOutput || this.sessionAutoPlayOverride)) {
+        this.recommendationMode = state.recommendationMode;
+      }
+    }
+    if (lostMyOutput) {
+      this.invalidateAutoPlay(true);
+    }
     this.player.setOutputActive(isMyOutput);
     this.player.setVolume(state.volume);
     if (state.eq?.bandsDb?.length === 10) {
@@ -713,34 +1039,44 @@ class EnwaveApp {
     this.lastKnownDurationMs = state.currentTrack?.durationMs ?? 0;
 
     if (state.currentTrack) {
-      const changed = prevTrackId !== state.currentTrack.id;
       this.lastSyncedTrackId = state.currentTrack.id;
       if (changed || becameMyOutput) {
+        this.mediaDurationMs = null;
+        this.streamInfo = null;
+        this.inspectedTrackId = null;
+        if (isMyOutput) {
+          this.listening.start(state.currentTrack, state.currentOrigin ?? 'manual', pos, performance.now());
+        }
         if (changed) {
           this.mobilePlayerSection =
             state.currentTrack.isLive || isLongMix(state.currentTrack) ? 'eq' : 'lyrics';
         }
-        void this.player.loadAndPlay(
-          state.currentTrack,
-          this.syncClient.getServerOrigin(),
-          this.offlineIds,
-          pos,
-          state.isPlaying,
-        );
-        if (changed) {
-          void this.loadLyricsFor(state.currentTrack);
-          void this.prefetchAutoPlayFor(state.currentTrack);
-          window.setTimeout(() => {
-            void this.refreshHistory().then(() => {
-              this.syncOriginIslandPreview();
-              this.render();
-            });
-          }, 450);
+        if (!committed) {
+          void this.player.loadAndPlay(
+            state.currentTrack, this.syncClient.getServerOrigin(), this.offlineIds, pos, state.isPlaying,
+          );
         }
+        if (isMyOutput) void this.inspectOfflineTrackMetadataIfAvailable(state.currentTrack);
+        this.invalidateAutoPlay(true);
+        void this.loadLyricsFor(state.currentTrack);
+        if (isMyOutput) void this.prefetchAutoPlayFor(state.currentTrack);
+        window.setTimeout(() => {
+          void this.refreshHistory().then(() => {
+            this.syncOriginIslandPreview();
+            this.render();
+          });
+        }, 450);
       } else {
-        this.player.setPlaying(state.isPlaying);
+        if (previous.isPlaying !== state.isPlaying) {
+          if (state.isPlaying && isMyOutput && !this.listening.active) {
+            this.listening.start(state.currentTrack, state.currentOrigin ?? 'manual', pos, performance.now());
+          } else {
+            this.listening.reanchor(pos, performance.now());
+          }
+          this.player.setPlaying(state.isPlaying);
+        }
         if (
-          Math.abs(this.player.getCurrentPositionMs() - pos) > 2500 &&
+          isMyOutput && Math.abs(this.player.getCurrentPositionMs() - pos) > 1800 &&
           !state.currentTrack.isLive
         ) {
           this.player.seekMs(pos);
@@ -752,6 +1088,15 @@ class EnwaveApp {
 
     this.syncOriginIslandPreview();
     this.ensureLiveClockLoop();
+    if (state.currentTrack) {
+      if (!state.isPlaying) {
+        this.persistSessionLocally('pause');
+      } else if (changed) {
+        this.persistSessionLocally('track_change');
+      } else if (state.queueEntries?.map(e => e.queueEntryId).join() !== previous.queueEntries?.map(e => e.queueEntryId).join()) {
+        this.persistSessionLocally('queue_change');
+      }
+    }
     this.render();
   }
 
@@ -768,7 +1113,7 @@ class EnwaveApp {
     let nextTrack: TrackItem | null = null;
     if (this.syncState.queue.length > 0) {
       nextTrack = this.syncState.queue[0] ?? null;
-    } else if (this.autoPlayEnabled && this.autoPlayQueue.length > 0) {
+    } else if (this.effectiveAutoPlay && this.autoPlayQueue.length > 0) {
       nextTrack = this.autoPlayQueue[0] ?? null;
     }
 
@@ -820,31 +1165,201 @@ class EnwaveApp {
     }
   }
 
-  private async prefetchAutoPlayFor(track: TrackItem): Promise<void> {
-    if (!this.autoPlayEnabled || track.isLive) return;
-    if (this.autoPlaySeedTrackId === track.id && this.autoPlayQueue.length >= 2) {
+  private canAppendAutoPlay(track: TrackItem | null | undefined): boolean {
+    if (this.candidatesExhausted) return false;
+    return canAppendAutoPlayForState({
+      autoPlayEnabled: this.effectiveAutoPlay,
+      currentTrack: track ?? null,
+      repeatMode: this.syncState.repeatMode ?? 'off',
+      sleepTimerEndOfTrack: this.sleepTimerMode === 'end_of_track',
+    });
+  }
+
+  private invalidateAutoPlay(clearQueue = true): void {
+    this.autoPlayGeneration += 1;
+    this.candidatesExhausted = false;
+    if (clearQueue) {
+      this.autoPlayQueue = [];
+      this.autoPlayReasons.clear();
+      this.autoPlaySeedTrackId = null;
+    }
+  }
+
+  private async prefetchAutoPlayFor(track: TrackItem, force = false): Promise<void> {
+    if (!this.canAppendAutoPlay(track)) return;
+    if (!force && this.autoPlaySeedTrackId === track.id && this.autoPlayQueue.length > 2) {
       this.syncOriginIslandPreview();
       return;
     }
     this.autoPlaySeedTrackId = track.id;
-    this.autoPlayQueue = this.autoPlayQueue.filter((t) => t.id !== track.id);
+    this.autoPlayQueue = force ? [] : this.autoPlayQueue.filter((t) => t.id !== track.id);
+    const expectedGen = this.autoPlayGeneration;
+    const expectedSyncGen = this.syncState.queueGeneration ?? 0;
 
     const excludeIds = [
       track.id,
       ...this.syncState.queue.map((q) => q.id),
+      ...this.autoPlayQueue.map((q) => q.id),
       ...this.historyEntries.slice(0, 15).map((h) => h.track.id),
     ];
     try {
-      const recs = await this.syncClient.getRecommendations(track, excludeIds);
-      if (this.syncState.currentTrack?.id !== track.id) return;
-      if (recs.length > 0) {
-        this.autoPlayQueue = recs;
-        this.registerTracks(recs);
+      const detailed: RankedRecommendationItem[] = await this.syncClient.getRecommendationsDetailed(
+        track,
+        excludeIds,
+        this.recommendationMode,
+        this.activeSessionKind,
+        this.activeSessionSeedArtist || undefined,
+      );
+      if (
+        expectedGen !== this.autoPlayGeneration ||
+        (this.syncState.queueGeneration ?? 0) !== expectedSyncGen ||
+        this.syncState.currentTrack?.id !== track.id ||
+        !this.canAppendAutoPlay(track)
+      ) {
+        return;
+      }
+      const existingIds = new Set<string>([
+        track.id,
+        ...this.syncState.queue.map((q) => q.id),
+        ...this.autoPlayQueue.map((q) => q.id),
+      ]);
+      const playableItems = detailed.filter(
+        (r) => !r.track.isLive && !isPreviewTrack(r.track) && !existingIds.has(r.track.id),
+      );
+      if (playableItems.length > 0) {
+        const nextTracks = playableItems.map((r) => r.track);
+        this.autoPlayQueue = force ? nextTracks : [...this.autoPlayQueue, ...nextTracks];
+        playableItems.forEach((r) => this.autoPlayReasons.set(r.track.id, r.reason || 'Lagu serupa'));
+        this.registerTracks(nextTracks);
         this.syncOriginIslandPreview();
+        this.render();
+      } else {
+        // Offline local fallback before declaring exhaustion
+        const offlineFallback = this.offlineTracks
+          .map((o) => o.track)
+          .filter((t) => !t.isLive && !existingIds.has(t.id))
+          .slice(0, 5);
+        if (offlineFallback.length > 0) {
+          this.autoPlayQueue = force ? offlineFallback : [...this.autoPlayQueue, ...offlineFallback];
+          offlineFallback.forEach((t) => this.autoPlayReasons.set(t.id, 'Dari koleksi offline'));
+          this.registerTracks(offlineFallback);
+          this.render();
+        } else {
+          this.candidatesExhausted = true;
+          if (this.activeSessionKind !== 'standard') {
+            this.showToast('Tidak ada kandidat lanjutan yang tersedia saat ini.');
+          }
+        }
+      }
+    } catch {
+      const existingIds = new Set<string>([
+        track.id,
+        ...this.syncState.queue.map((q) => q.id),
+        ...this.autoPlayQueue.map((q) => q.id),
+      ]);
+      const offlineFallback = this.offlineTracks
+        .map((o) => o.track)
+        .filter((t) => !t.isLive && !existingIds.has(t.id))
+        .slice(0, 5);
+      if (offlineFallback.length > 0) {
+        this.autoPlayQueue = force ? offlineFallback : [...this.autoPlayQueue, ...offlineFallback];
+        offlineFallback.forEach((t) => this.autoPlayReasons.set(t.id, 'Dari koleksi offline'));
+        this.registerTracks(offlineFallback);
+        this.render();
+      }
+    }
+  }
+
+  private async startAlgorithmicRadio(
+    kind: AlgorithmicSessionKind,
+    seed: TrackItem,
+    seedArtist = '',
+  ): Promise<void> {
+    if (seed.isLive) {
+      this.showToast('Radio rekomendasi hanya tersedia untuk rekaman musik, bukan radio live.');
+      return;
+    }
+    const existingEntries = this.syncState.queueEntries ?? [];
+    const replacedCollection = existingEntries.filter((e) => e.origin === 'collection');
+    const sameTrackActive =
+      kind === 'track_radio' && this.syncState.currentTrack?.id === seed.id;
+
+    this.activeSessionKind = kind;
+    this.activeSessionSeedArtist = seedArtist || seed.artist;
+    // A4: Mulai Wave / Radio enables continuation for THIS session only without altering global autoPlayEnabled!
+    this.sessionAutoPlayOverride = true;
+    this.candidatesExhausted = false;
+    this.invalidateAutoPlay(true);
+
+    if (replacedCollection.length > 0) {
+      const removedIds = replacedCollection.map((e) => e.queueEntryId);
+      const snapshotTracks = replacedCollection.map((e) => e.track);
+      removedIds.forEach((qid) => {
+        this.syncClient.send({ type: 'REMOVE_QUEUE_ENTRY', payload: { queueEntryId: qid } });
+      });
+      const label =
+        kind === 'wave'
+          ? 'Wave dimulai'
+          : kind === 'artist_radio'
+            ? `Radio Artis ${seedArtist || seed.artist}`
+            : 'Radio Lagu dimulai';
+      this.showToast(`${label} · ${replacedCollection.length} lagu koleksi diganti`, {
+        label: 'Urungkan',
+        handler: () => {
+          snapshotTracks.forEach((tr) => {
+            this.syncClient.send({ type: 'ADD_TO_QUEUE', payload: { track: tr } });
+          });
+        },
+      });
+    } else if (sameTrackActive) {
+      this.showToast(`Radio Lagu dilanjutkan dari ${seed.title}`);
+    }
+
+    if (!sameTrackActive) {
+      await this.playTrack(seed, 'seed');
+    } else {
+      this.syncClient.send({ type: 'SET_SESSION_CONTEXT', payload: this.sessionContext() });
+    }
+    await this.prefetchAutoPlayFor(seed, true);
+    this.render();
+  }
+
+  private async replaceAutoPlayRow(trackId: string): Promise<void> {
+    const idx = this.autoPlayQueue.findIndex((t) => t.id === trackId);
+    const seed = this.syncState.currentTrack;
+    if (idx < 0 || !seed) return;
+    const excludeIds = [
+      seed.id,
+      trackId,
+      ...this.syncState.queue.map((q) => q.id),
+      ...this.autoPlayQueue.map((q) => q.id),
+    ];
+    try {
+      const detailed = await this.syncClient.getRecommendationsDetailed(
+        seed,
+        excludeIds,
+        this.recommendationMode,
+      );
+      const replacement = detailed.find(
+        (r) =>
+          !r.track.isLive &&
+          !isPreviewTrack(r.track) &&
+          r.track.id !== trackId &&
+          !this.autoPlayQueue.some((q) => q.id === r.track.id),
+      );
+      if (replacement) {
+        this.autoPlayQueue[idx] = replacement.track;
+        this.autoPlayReasons.set(replacement.track.id, replacement.reason || 'Lagu serupa');
+        this.registerTracks([replacement.track]);
+        this.syncOriginIslandPreview();
+        this.showToast(`Diganti dengan ${replacement.track.title}`);
+        this.render();
+      } else {
+        this.autoPlayQueue.splice(idx, 1);
         this.render();
       }
     } catch {
-      // ignore network error
+      this.showToast('Belum ada pengganti yang cocok.');
     }
   }
 
@@ -864,9 +1379,11 @@ class EnwaveApp {
   }
 
   private async handleTrackEnded(): Promise<void> {
+    this.finishListening('completed');
     if (this.sleepTimerMode === 'end_of_track') {
       this.sleepTimerMode = 'off';
       this.sleepTimerEndEpochMs = 0;
+      this.persistSessionLocally('completed', true);
       this.syncClient.send({
         type: 'TOGGLE_PLAY',
         payload: { isPlaying: false, positionMs: 0 },
@@ -883,13 +1400,14 @@ class EnwaveApp {
       return;
     }
 
-    if (this.autoPlayEnabled && this.syncState.currentTrack) {
-      const current = this.syncState.currentTrack;
+    if (this.canAppendAutoPlay(this.syncState.currentTrack)) {
+      const current = this.syncState.currentTrack!;
+      const expectedGen = this.autoPlayGeneration;
       if (this.autoPlayQueue.length > 0) {
         const next = this.autoPlayQueue.shift()!;
         this.trackRegistry.set(next.id, next);
         this.showToast(`Berikutnya: ${next.title}`);
-        void this.playTrack(next);
+        void this.playTrack(next, 'autoplay');
         return;
       }
       try {
@@ -897,19 +1415,30 @@ class EnwaveApp {
           current.id,
           ...this.historyEntries.slice(0, 15).map((h) => h.track.id),
         ];
-        const recs = await this.syncClient.getRecommendations(current, excludeIds);
-        const next = recs[0];
+        const results = await this.syncClient.getRecommendationsDetailed(current, excludeIds,
+          this.recommendationMode, this.activeSessionKind, this.activeSessionSeedArtist || undefined);
+        const recs = results.map(item => item.track);
+        if (
+          expectedGen !== this.autoPlayGeneration ||
+          this.syncState.currentTrack?.id !== current.id ||
+          !this.canAppendAutoPlay(current)
+        ) {
+          return;
+        }
+        const playable = recs.filter((r) => !r.isLive && !isPreviewTrack(r));
+        const next = playable[0];
         if (next) {
-          this.autoPlayQueue = recs.slice(1);
-          this.registerTracks(recs);
+          this.autoPlayQueue = playable.slice(1);
+          this.registerTracks(playable);
           this.showToast(`Berikutnya: ${next.title}`);
-          void this.playTrack(next);
+          void this.playTrack(next, 'autoplay');
           return;
         }
       } catch {
         // fallback to normal stop
       }
     }
+    this.persistSessionLocally('completed', true);
 
     this.syncClient.send({ type: 'NEXT_TRACK' });
   }
@@ -917,6 +1446,8 @@ class EnwaveApp {
   private async loadLyricsFor(track: TrackItem): Promise<void> {
     if (this.currentLyricsTrackId === track.id) return;
     this.currentLyricsTrackId = track.id;
+    this.lyricsLoading = !track.isLive;
+    this.lyricsManualScroll = false;
     this.lyricLines = [];
     this.plainLyrics = '';
     this.activeLyricIdx = -1;
@@ -928,9 +1459,14 @@ class EnwaveApp {
     } catch {
       // ignore
     }
+    if (track.isLive) {
+      this.render();
+      return;
+    }
     try {
       const res = await this.syncClient.fetchLyrics(track);
       if (this.currentLyricsTrackId !== track.id) return;
+      this.lyricsLoading = false;
       if (res?.syncedLyrics) {
         this.lyricLines = parseLrcLyrics(res.syncedLyrics);
         try {
@@ -946,8 +1482,22 @@ class EnwaveApp {
       this.render();
       this.updateLiveTimeDom();
     } catch {
-      // ignore
+      if (this.currentLyricsTrackId === track.id) {
+        this.lyricsLoading = false;
+        this.render();
+      }
     }
+  }
+
+  private findLocalSearchMatches(query: string): TrackItem[] {
+    const pool: TrackItem[] = [
+      ...this.offlineTracks.map((r) => r.track),
+      ...this.favorites,
+      ...this.historyEntries.map((h) => h.track),
+      ...(this.activePlaylistDetail?.tracks ?? []),
+      ...[...this.catalogCache.values()].flatMap((c) => c.tracks),
+    ];
+    return filterOfflineLibraryTracks(query, pool, 12);
   }
 
   private async runSearch(query: string, source = 'all'): Promise<void> {
@@ -959,28 +1509,65 @@ class EnwaveApp {
     this.searchQuery = clean;
     this.view = 'search';
     this.searchError = '';
+    this.searchGeneration += 1;
+    const myGen = this.searchGeneration;
+    this.searchAbortController?.abort();
+    this.searchAbortController = null;
+
     if (!clean && source === 'all') {
       this.searchResults = [];
+      this.searchLoading = false;
       this.render();
       return;
     }
     if (clean) this.saveRecentSearch(clean);
+
+    // Stage D progressive search: show instant local matches immediately
+    const localMatches = clean && source === 'all' ? this.findLocalSearchMatches(clean) : [];
+    this.searchResults = localMatches;
+    this.registerTracks(localMatches);
     this.searchLoading = true;
     this.render();
+
+    const controller = new AbortController();
+    this.searchAbortController = controller;
     try {
-      const results = await this.syncClient.searchOnline(clean, source);
-      this.searchResults = results;
-      this.registerTracks(results);
+      const remoteResults = await this.syncClient.searchOnline(clean, source, controller.signal);
+      if (myGen !== this.searchGeneration) return;
+      // Append remote results BELOW local hits so already-visible rows do not jump
+      const seen = new Set<string>();
+      const merged: TrackItem[] = [];
+      for (const loc of localMatches) {
+        if (!seen.has(loc.id)) {
+          seen.add(loc.id);
+          merged.push(loc);
+        }
+      }
+      for (const rem of remoteResults) {
+        if (!seen.has(rem.id)) {
+          seen.add(rem.id);
+          merged.push(rem);
+        }
+      }
+      this.searchResults = merged;
+      this.registerTracks(merged);
     } catch (err) {
-      this.searchError = err instanceof Error ? err.message : 'Pencarian gagal';
-      this.searchResults = [];
+      if (myGen !== this.searchGeneration) return;
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      this.searchError =
+        err instanceof Error
+          ? `${err.message}. Periksa koneksi internet lalu coba lagi.`
+          : 'Koneksi pencarian gagal.';
     } finally {
-      this.searchLoading = false;
-      this.render();
+      if (myGen === this.searchGeneration) {
+        this.searchLoading = false;
+        this.render();
+      }
     }
   }
 
-  private async playTrack(track: TrackItem): Promise<void> {
+  private async playTrack(track: TrackItem, origin: 'manual' | 'autoplay' | 'seed' = 'manual'): Promise<void> {
+    if (origin === 'manual') this.resetRadio();
     let chosen = track;
     // Audio-first: for normal YouTube tracks, transparently resolve direct full audio stream if available
     if (
@@ -1008,6 +1595,8 @@ class EnwaveApp {
       type: 'PLAY_TRACK',
       payload: {
         track: chosen,
+        context: this.sessionContext(),
+        origin: origin === 'autoplay' ? 'autoplay' : 'manual',
         deviceId: this.syncClient.deviceId,
       },
     });
@@ -1040,6 +1629,7 @@ class EnwaveApp {
         // keep original track
       }
     }
+    this.resetRadio();
     this.syncClient.playPlaylist(list, idx);
   }
 
@@ -1102,13 +1692,18 @@ class EnwaveApp {
     return `${min}:${sec.toString().padStart(2, '0')}`;
   }
 
-  private showToast(msg: string): void {
+  private showToast(msg: string, action?: { label: string; handler: () => void }): void {
     this.toastMessage = msg;
+    this.toastAction = action ?? null;
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
-    this.toastTimer = window.setTimeout(() => {
-      this.toastMessage = '';
-      this.updateToastDom();
-    }, 3200);
+    this.toastTimer = window.setTimeout(
+      () => {
+        this.toastMessage = '';
+        this.toastAction = null;
+        this.updateToastDom();
+      },
+      action ? 4800 : 3200,
+    );
     this.updateToastDom();
   }
 
@@ -1118,13 +1713,28 @@ class EnwaveApp {
       existing?.remove();
       return;
     }
-    if (existing) {
-      existing.textContent = this.toastMessage;
-    } else {
-      const el = document.createElement('div');
-      el.id = 'enwave-toast';
-      el.className = 'toast';
-      el.textContent = this.toastMessage;
+    const el = existing ?? document.createElement('div');
+    el.id = 'enwave-toast';
+    el.className = 'toast';
+    el.innerHTML = '';
+    const span = document.createElement('span');
+    span.textContent = this.toastMessage;
+    el.appendChild(span);
+    if (this.toastAction) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-action-btn';
+      btn.textContent = this.toastAction.label;
+      const fn = this.toastAction.handler;
+      btn.onclick = () => {
+        fn();
+        this.toastMessage = '';
+        this.toastAction = null;
+        this.updateToastDom();
+      };
+      el.appendChild(btn);
+    }
+    if (!existing) {
       document.body.appendChild(el);
     }
   }
@@ -1167,7 +1777,7 @@ class EnwaveApp {
         const val = data[i] ?? 0;
         const norm = val / 255;
         const barH = Math.max(2, norm * (h - 8));
-        ctx.fillStyle = norm > 0.58 ? '#1db954' : norm > 0.3 ? '#a1a1aa' : '#3f3f46';
+        ctx.fillStyle = norm > 0.58 ? '#ffffff' : norm > 0.3 ? '#a1a1aa' : '#3f3f46';
         ctx.fillRect(i * (barW + gap), h - barH, barW, barH);
       }
     });
@@ -1194,14 +1804,38 @@ class EnwaveApp {
     }, 1000);
   }
 
-  private scrollActiveLyricIntoContainer(el: HTMLElement): void {
+  private setNowPlayingMode(nextMode: NowPlayingMode, openOverlayOnDesktop = true): void {
+    this.nowPlayingMode = nextMode;
+    localStorage.setItem(STORAGE_NOW_PLAYING_MODE, nextMode);
+    if (!this.mobilePlayerOpen && openOverlayOnDesktop) {
+      if (nextMode === 'lyrics') {
+        this.modal = 'lyrics-fullscreen';
+      } else if (nextMode === 'focus') {
+        this.modal = 'focus-player';
+      } else if (this.modal === 'lyrics-fullscreen' || this.modal === 'focus-player') {
+        this.modal = 'none';
+      }
+    }
+    this.render();
+    this.updateLiveTimeDom();
+  }
+
+  private prefersReducedMotion(): boolean {
+    return typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  private scrollActiveLyricIntoContainer(el: HTMLElement, force = false): void {
+    if (this.lyricsManualScroll && !force) return;
     const container = el.closest<HTMLElement>('.lyrics-scroll-stage');
     if (!container) return;
     const targetTop =
       el.offsetTop - container.offsetTop - container.clientHeight / 2 + el.clientHeight / 2;
+    const dur = getTransitionDurationMs(this.prefersReducedMotion());
     container.scrollTo({
       top: Math.max(0, targetTop),
-      behavior: 'smooth',
+      behavior: dur === 0 ? 'auto' : 'smooth',
     });
   }
 
@@ -1212,6 +1846,13 @@ class EnwaveApp {
     const durStr = this.syncState.currentTrack?.isLive ? 'LIVE' : formatDuration(dur || null);
     const pct = dur > 0 ? Math.max(0, Math.min(100, (pos / dur) * 100)) : 0;
 
+    const hero = document.querySelector<HTMLElement>('[data-home-time]');
+    if (hero && this.syncState.currentTrack && !this.syncState.currentTrack.isLive) {
+      const text = `${this.syncState.currentTrack.artist} · ${posStr} / ${durStr}`;
+      if (hero.textContent !== text) hero.textContent = hero.title = text;
+      const progress = document.querySelector<HTMLElement>('.hero-progress-fill');
+      if (progress) progress.style.width = `${pct.toFixed(2)}%`;
+    }
     document.querySelectorAll<HTMLElement>('[data-live-pos]').forEach((el) => {
       if (el.textContent !== posStr) el.textContent = posStr;
     });
@@ -1292,6 +1933,14 @@ class EnwaveApp {
       }
     });
 
+    window.addEventListener('pagehide', () => {
+      if (!this.wasMyOutput || !this.syncState.currentTrack) return;
+      this.finishListening('stopped');
+      this.persistSessionLocally('pause');
+      if (this.syncState.isPlaying) this.syncClient.send({
+        type: 'TOGGLE_PLAY', payload: { isPlaying: false, positionMs: Math.round(this.lastKnownPositionMs) },
+      });
+    });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         this.updateLiveTimeDom();
@@ -1333,15 +1982,7 @@ class EnwaveApp {
         inp?.focus();
       } else if (e.code === 'Space') {
         e.preventDefault();
-        if (this.syncState.currentTrack) {
-          this.syncClient.send({
-            type: 'TOGGLE_PLAY',
-            payload: {
-              isPlaying: !this.syncState.isPlaying,
-              positionMs: this.player.getCurrentPositionMs(),
-            },
-          });
-        }
+        this.togglePlayback();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         const nextPos = this.lastKnownPositionMs + 5000;
@@ -1354,7 +1995,7 @@ class EnwaveApp {
         this.syncClient.send({ type: 'SEEK', payload: { positionMs: nextPos } });
       } else if (e.shiftKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        this.syncClient.send({ type: 'NEXT_TRACK' });
+        this.advanceTrack('skipped');
       } else if (e.shiftKey && e.key.toLowerCase() === 'p') {
         e.preventDefault();
         this.handlePrevTrack(this.lastKnownPositionMs);
@@ -1371,8 +2012,33 @@ class EnwaveApp {
         }
       } else if (e.key.toLowerCase() === 'l') {
         e.preventDefault();
-        this.modal = this.modal === 'lyrics-fullscreen' ? 'none' : 'lyrics-fullscreen';
-        this.render();
+        this.setNowPlayingMode(this.modal === 'lyrics-fullscreen' ? 'classic' : 'lyrics', true);
+      } else if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        if (this.syncState.currentTrack) {
+          this.setNowPlayingMode(this.modal === 'focus-player' ? 'classic' : 'focus', true);
+        }
+      }
+    });
+
+    const markLyricsManualScroll = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.lyrics-scroll-stage') && this.lyricLines.length > 0 && !this.lyricsManualScroll) {
+        this.lyricsManualScroll = true;
+        document.querySelectorAll<HTMLElement>('.lyrics-return-btn').forEach((btn) => {
+          btn.style.display = 'inline-flex';
+        });
+      }
+    };
+    this.root.addEventListener('wheel', markLyricsManualScroll, { passive: true });
+    this.root.addEventListener('touchmove', markLyricsManualScroll, { passive: true });
+
+    this.root.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const el = e.target as HTMLElement | null;
+      if (el && el.getAttribute('role') === 'button' && el.dataset.action) {
+        e.preventDefault();
+        el.click();
       }
     });
 
@@ -1400,9 +2066,15 @@ class EnwaveApp {
       switch (action) {
         case 'nav':
           this.navigateTo(val as MainView);
+          if (val === 'recall') {
+            void this.refreshRecall(this.recallWindow);
+          }
           if (val === 'search') {
-            const inp = document.getElementById('search-page-input') as HTMLInputElement | null;
-            if (inp && !this.searchQuery) inp.focus();
+            const mobileInp = document.getElementById('search-page-input') as HTMLInputElement | null;
+            const deskInp = document.getElementById('global-search-input') as HTMLInputElement | null;
+            const visibleInp =
+              mobileInp && mobileInp.offsetParent !== null ? mobileInp : deskInp;
+            if (visibleInp && !this.searchQuery) visibleInp.focus();
           }
           break;
 
@@ -1449,8 +2121,161 @@ class EnwaveApp {
 
         case 'right-tab':
           this.rightTab = val as RightPanelTab;
+          if (this.rightPanelCollapsed) {
+            this.rightPanelCollapsed = false;
+            localStorage.setItem(STORAGE_RIGHT_COLLAPSED, 'false');
+          }
           this.render();
           break;
+
+        case 'toggle-right-panel':
+          this.rightPanelCollapsed = !this.rightPanelCollapsed;
+          localStorage.setItem(STORAGE_RIGHT_COLLAPSED, String(this.rightPanelCollapsed));
+          this.render();
+          break;
+
+        case 'play-home-primary': {
+          const cur = this.syncState.currentTrack;
+          if (cur) {
+            if (this.restoredSessionWarning) {
+              this.showToast(this.restoredSessionWarning);
+              this.restoredSessionWarning = null;
+            }
+            this.togglePlayback();
+            break;
+          }
+          const catalogPool = [
+            ...(this.catalogCache.get('viral-id')?.tracks ?? []),
+            ...(this.catalogCache.get('indie-id')?.tracks ?? []),
+          ];
+          if (!this.connected && catalogPool.length === 0 && this.offlineTracks.length > 0) {
+            this.navigateTo('downloads');
+            break;
+          }
+          const resume = this.historyEntries[0]?.track;
+          const waveSeed =
+            resume ||
+            this.favorites[0] ||
+            this.homeForYouCandidates[0] ||
+            catalogPool[0] ||
+            this.offlineTracks[0]?.track ||
+            null;
+          if (waveSeed) {
+            void this.startAlgorithmicRadio('wave', waveSeed);
+          } else {
+            void this.openCatalog('viral-id');
+          }
+          break;
+        }
+
+        case 'start-track-radio': {
+          this.sheetTrack = null;
+          const tr = this.trackRegistry.get(id);
+          if (tr) void this.startAlgorithmicRadio('track_radio', tr);
+          break;
+        }
+
+        case 'start-artist-radio': {
+          this.sheetTrack = null;
+          const tr = this.trackRegistry.get(id);
+          if (tr) void this.startAlgorithmicRadio('artist_radio', tr, tr.artist);
+          break;
+        }
+
+        case 'toggle-onboarding-panel':
+          this.onboardingExpanded = !this.onboardingExpanded;
+          if (this.onboardingExpanded) {
+            this.onboardingDraft = new Set(this.onboardingArtists);
+          }
+          this.render();
+          break;
+
+        case 'toggle-onboarding-artist':
+          if (val) {
+            if (this.onboardingDraft.has(val)) this.onboardingDraft.delete(val);
+            else this.onboardingDraft.add(val);
+            this.render();
+          }
+          break;
+
+        case 'save-onboarding':
+          this.onboardingArtists = [...this.onboardingDraft];
+          this.onboardingDismissed = true;
+          this.onboardingExpanded = false;
+          localStorage.setItem(STORAGE_ONBOARDING_ARTISTS, JSON.stringify(this.onboardingArtists));
+          localStorage.setItem(STORAGE_ONBOARDING_DISMISSED, 'true');
+          this.showToast('Preferensi personalisasi tersimpan.');
+          void this.refreshPersonalizedHome();
+          this.render();
+          break;
+
+        case 'skip-onboarding':
+          this.onboardingDismissed = true;
+          this.onboardingExpanded = false;
+          localStorage.setItem(STORAGE_ONBOARDING_DISMISSED, 'true');
+          this.render();
+          break;
+
+        case 'set-rec-mode':
+          if (val === 'similar' || val === 'balanced' || val === 'explore') {
+            this.recommendationMode = val;
+            localStorage.setItem(STORAGE_REC_MODE, val);
+            this.invalidateAutoPlay(true);
+            if (this.syncState.currentTrack && this.effectiveAutoPlay && this.wasMyOutput) {
+              this.syncClient.send({ type: 'SET_SESSION_CONTEXT', payload: this.sessionContext() });
+              void this.prefetchAutoPlayFor(this.syncState.currentTrack, true);
+            }
+            this.render();
+          }
+          break;
+
+        case 'replace-autoplay-row':
+          if (id) {
+            void this.replaceAutoPlayRow(id);
+          }
+          break;
+
+        case 'less-like-this': {
+          this.sheetTrack = null;
+          const tr = this.trackRegistry.get(id);
+          if (tr) {
+            void this.syncClient.submitSoftFeedback(tr, 'less_like_this');
+            this.showToast(`Akan mengurangi lagu serupa ${tr.title}`);
+            this.render();
+          }
+          break;
+        }
+
+        case 'less-artist': {
+          this.sheetTrack = null;
+          const tr = this.trackRegistry.get(id);
+          if (tr) {
+            void this.syncClient.submitSoftFeedback(tr, 'less_artist');
+            this.showToast(`Akan mengurangi rekomendasi ${tr.artist}`);
+            this.render();
+          }
+          break;
+        }
+
+        case 'block-track': {
+          this.sheetTrack = null;
+          const tr = this.trackRegistry.get(id);
+          if (tr) {
+            void this.syncClient.blockTrack(tr);
+            this.autoPlayQueue = this.autoPlayQueue.filter((q) => q.id !== tr.id);
+            if (this.syncState.currentTrack?.id === tr.id) {
+              this.syncClient.send({ type: 'NEXT_TRACK' });
+            }
+            this.showToast(`Jangan putar lagi: ${tr.title}`, {
+              label: 'Urungkan',
+              handler: () => {
+                void this.syncClient.unblockTrack(tr.id);
+              },
+            });
+            this.render();
+          }
+          break;
+        }
 
         case 'mobile-fp-sec':
           this.mobilePlayerSection = val as 'lyrics' | 'upnext' | 'eq';
@@ -1526,18 +2351,60 @@ class EnwaveApp {
           break;
         }
 
-        case 'remove-queue': {
-          const idx = Number(val);
-          if (!Number.isNaN(idx)) {
-            this.syncClient.send({ type: 'REMOVE_FROM_QUEUE', payload: { index: idx } });
+        case 'play-next-track': {
+          this.sheetTrack = null;
+          const track = this.trackRegistry.get(id);
+          if (track) {
+            this.syncClient.send({ type: 'PLAY_NEXT', payload: { track } });
+            this.showToast(`Akan diputar berikutnya: ${track.title}`);
+            this.render();
           }
           break;
         }
 
-        case 'clear-queue':
-          this.syncClient.clearQueue();
-          this.showToast('Antrean dibersihkan.');
+        case 'play-search-all': {
+          const filtered = this.getFilteredSearchResults();
+          const { fullTracks } = separatePlayableSearchTracks(filtered);
+          const toPlay = fullTracks.length > 0 ? fullTracks : filtered;
+          if (toPlay.length > 0) {
+            void this.playTrackList(toPlay, 0);
+          }
           break;
+        }
+
+        case 'remove-queue': {
+          const entryId = target.dataset.entryId || '';
+          if (entryId) {
+            this.syncClient.send({ type: 'REMOVE_QUEUE_ENTRY', payload: { queueEntryId: entryId } });
+          } else {
+            const idx = Number(val);
+            if (!Number.isNaN(idx)) {
+              this.syncClient.send({ type: 'REMOVE_FROM_QUEUE', payload: { index: idx } });
+            }
+          }
+          break;
+        }
+
+        case 'clear-queue': {
+          const snapshot = [...this.syncState.queue];
+          this.lastClearedManualTracks = snapshot;
+          this.syncClient.clearQueue();
+          this.showToast(
+            'Antrean dibersihkan.',
+            snapshot.length > 0
+              ? {
+                  label: 'Urungkan',
+                  handler: () => {
+                    this.lastClearedManualTracks.forEach((tr) => {
+                      this.syncClient.send({ type: 'ADD_TO_QUEUE', payload: { track: tr } });
+                    });
+                    this.lastClearedManualTracks = [];
+                  },
+                }
+              : undefined,
+          );
+          break;
+        }
 
         case 'download-track': {
           this.sheetTrack = null;
@@ -1648,25 +2515,11 @@ class EnwaveApp {
           break;
 
         case 'toggle-play':
-          if (this.syncState.currentTrack) {
-            this.syncClient.send({
-              type: 'TOGGLE_PLAY',
-              payload: {
-                isPlaying: !this.syncState.isPlaying,
-                positionMs: this.player.getCurrentPositionMs(),
-              },
-            });
-          }
+          this.togglePlayback();
           break;
 
         case 'next-track':
-          if (this.syncState.queue.length === 0 && this.autoPlayEnabled && this.autoPlayQueue.length > 0) {
-            const next = this.autoPlayQueue.shift()!;
-            this.trackRegistry.set(next.id, next);
-            void this.playTrack(next);
-          } else {
-            this.syncClient.send({ type: 'NEXT_TRACK' });
-          }
+          this.advanceTrack('skipped');
           break;
 
         case 'prev-track':
@@ -1688,9 +2541,14 @@ class EnwaveApp {
           }
           break;
 
-        case 'toggle-shuffle':
-          this.syncClient.setShuffle(!this.syncState.shuffle);
+        case 'toggle-shuffle': {
+          const colEntries = (this.syncState.queueEntries ?? []).filter((e) => e.origin === 'collection');
+          const flowOk = isFlowAvailableForEntries(colEntries);
+          const nextMode = cycleShuffleMode(this.syncState.shuffleMode, this.syncState.shuffle, flowOk);
+          this.syncClient.setShuffleMode(nextMode);
+          this.showToast(`Acak: ${shuffleModeLabel(nextMode)}`);
           break;
+        }
 
         case 'cycle-repeat':
           this.syncClient.setRepeat(cycleRepeatMode(this.syncState.repeatMode));
@@ -1709,19 +2567,27 @@ class EnwaveApp {
           break;
 
         case 'handoff-device':
+          if (this.syncState.pendingHandoff || this.syncState.activeOutputDeviceId === id) break;
+          if (!this.syncState.currentTrack || !this.connected) {
+            this.showToast('Pilih lagu dan hubungkan perangkat terlebih dahulu.');
+            break;
+          }
           this.syncClient.send({
-            type: 'HANDOFF_DEVICE',
+            type: 'PREPARE_HANDOFF',
             payload: {
               targetDeviceId: id,
-              positionMs: this.lastKnownPositionMs,
+              handoffId: `${this.syncClient.deviceId}-${Date.now()}`,
+              expectedStateSeq: this.syncState.stateSeq,
+              context: this.wasMyOutput ? this.sessionContext() : undefined,
+              positionMs: Math.round(this.lastKnownPositionMs),
             },
           });
-          this.showToast('Output audio dipindahkan.');
           break;
 
         case 'eq-preset': {
           const bands = EQ_PRESETS[val];
           if (bands) {
+            this.saveEqPresetForActiveOutput(val, [...bands]);
             this.syncClient.send({
               type: 'SET_EQ',
               payload: { presetName: val, bandsDb: [...bands] },
@@ -1738,20 +2604,83 @@ class EnwaveApp {
           }
           break;
 
+        case 'set-crossfade-sec': {
+          this.crossfadeSec = clampCrossfadeSec(Number(val));
+          localStorage.setItem(STORAGE_CROSSFADE_SEC, String(this.crossfadeSec));
+          localStorage.setItem(STORAGE_CROSSFADE, String(this.crossfadeSec > 0));
+          this.player.setCrossfadeSec(this.crossfadeSec);
+          this.render();
+          break;
+        }
+
         case 'toggle-crossfade':
-          this.crossfadeEnabled = !this.crossfadeEnabled;
-          localStorage.setItem(STORAGE_CROSSFADE, String(this.crossfadeEnabled));
-          this.player.setCrossfadeEnabled(this.crossfadeEnabled);
+          this.crossfadeSec = this.crossfadeSec > 0 ? 0 : 3;
+          localStorage.setItem(STORAGE_CROSSFADE_SEC, String(this.crossfadeSec));
+          localStorage.setItem(STORAGE_CROSSFADE, String(this.crossfadeSec > 0));
+          this.player.setCrossfadeSec(this.crossfadeSec);
+          this.render();
+          break;
+
+        case 'toggle-normalize':
+          this.volumeNormalizationEnabled = !this.volumeNormalizationEnabled;
+          localStorage.setItem(STORAGE_NORMALIZE, String(this.volumeNormalizationEnabled));
+          this.player.setVolumeNormalizationEnabled(this.volumeNormalizationEnabled);
           this.render();
           break;
 
         case 'toggle-autoplay':
-          this.autoPlayEnabled = !this.autoPlayEnabled;
+          this.autoPlayEnabled = !this.effectiveAutoPlay;
+          if (!this.autoPlayEnabled && this.sessionAutoPlayOverride) {
+            this.resetRadio();
+            this.syncClient.send({ type: 'SET_SESSION_CONTEXT', payload: this.sessionContext() });
+          }
           localStorage.setItem(STORAGE_AUTOPLAY, String(this.autoPlayEnabled));
+          if (!this.autoPlayEnabled) {
+            this.invalidateAutoPlay(true);
+            this.syncClient.send({ type: 'CLEAR_AUTO_PLAY' });
+            this.syncOriginIslandPreview();
+          } else if (this.syncState.currentTrack) {
+            void this.prefetchAutoPlayFor(this.syncState.currentTrack);
+          }
           this.render();
           break;
 
+        case 'recall-range': {
+          const nextWin: RecallWindow =
+            val === '7d' ? 'days7' : val === 'month' ? 'month' : 'days30';
+          this.recallWindow = nextWin;
+          void this.refreshRecall(nextWin);
+          break;
+        }
+
+        case 'toggle-recall-recording': {
+          const nextVal = !(this.recallSummary?.recordingEnabled ?? true);
+          void this.syncClient.setRecallRecordingEnabled(nextVal).then(() => {
+            this.resetListening(nextVal);
+            this.showToast(
+              nextVal ? 'Pencatatan Recall diaktifkan.' : 'Pencatatan Recall dijeda.',
+            );
+            void this.refreshRecall(this.recallWindow);
+          });
+          break;
+        }
+
+        case 'clear-recall-data': {
+          const ok = window.confirm(
+            'Hapus semua data sesi Recall lokal? Favorit, playlist, dan unduhan offline TIDAK akan dihapus.',
+          );
+          if (ok) {
+            void this.syncClient.clearRecallData().then(() => {
+              this.resetListening(this.recallSummary?.recordingEnabled !== false);
+              this.showToast('Data Recall dihapus. Favorit, playlist & unduhan tetap aman.');
+              void this.refreshRecall(this.recallWindow);
+            });
+          }
+          break;
+        }
+
         case 'seek-lyric': {
+          this.lyricsManualScroll = false;
           const ms = Number(val);
           if (!Number.isNaN(ms)) {
             this.player.seekMs(ms);
@@ -1760,7 +2689,34 @@ class EnwaveApp {
           break;
         }
 
+        case 'return-active-lyric': {
+          this.lyricsManualScroll = false;
+          document.querySelectorAll<HTMLElement>('.lyrics-return-btn').forEach((btn) => {
+            btn.style.display = 'none';
+          });
+          document.querySelectorAll<HTMLElement>('[data-lyric-idx].active').forEach((el) => {
+            this.scrollActiveLyricIntoContainer(el, true);
+          });
+          break;
+        }
+
+        case 'set-now-playing-mode': {
+          const nextMode = normalizeNowPlayingMode(val);
+          this.setNowPlayingMode(nextMode, !this.mobilePlayerOpen);
+          break;
+        }
+
         case 'open-modal':
+          if (val === 'lyrics-fullscreen') {
+            this.setNowPlayingMode('lyrics', true);
+            break;
+          }
+          if (val === 'focus-player') {
+            if (this.syncState.currentTrack) {
+              this.setNowPlayingMode('focus', true);
+            }
+            break;
+          }
           this.modal = val as typeof this.modal;
           if (val === 'pair') {
             void this.syncClient.getPairInfo().then((info) => {
@@ -1772,6 +2728,10 @@ class EnwaveApp {
           break;
 
         case 'close-modal':
+          if (this.modal === 'focus-player' || this.modal === 'lyrics-fullscreen') {
+            this.nowPlayingMode = 'classic';
+            localStorage.setItem(STORAGE_NOW_PLAYING_MODE, 'classic');
+          }
           this.modal = 'none';
           this.render();
           break;
@@ -1797,6 +2757,58 @@ class EnwaveApp {
               this.render();
             });
           }
+          break;
+        }
+
+        case 'clear-temp-cache': {
+          this.catalogCache.clear();
+          this.searchResults = [];
+          this.showToast('Cache sementara dibersihkan. Unduhan offline tetap aman.');
+          this.render();
+          break;
+        }
+
+        case 'export-library-json': {
+          void this.syncClient.exportLibraryBackup().then((backup) => {
+            if (!backup) {
+              this.showToast('Gagal mengekspor pustaka. Pastikan server lokal berjalan.');
+              return;
+            }
+            const raw = JSON.stringify(backup, null, 2);
+            const blob = new Blob([raw], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `enwave-library-backup-v${backup.schemaVersion}.json`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            this.showToast(
+              `Ekspor JSON v${backup.schemaVersion}: ${backup.playlists.length} playlist, ${backup.favorites.length} favorit.`,
+            );
+          });
+          break;
+        }
+
+        case 'import-library-json': {
+          const raw = window.prompt('Tempel isi JSON cadangan pustaka ENWave v1:');
+          if (!raw || !raw.trim()) break;
+          const check = validateLibraryBackupJson(raw);
+          if (!check.ok) {
+            this.showToast(`Impor dibatalkan: ${check.error}`);
+            break;
+          }
+          void this.syncClient.importLibraryBackup(raw).then(async (res) => {
+            if (!res.ok) {
+              this.showToast(`Impor gagal: ${res.error}`);
+              return;
+            }
+            await Promise.all([this.refreshPlaylists(), this.refreshFavorites()]);
+            const s = res.summary;
+            this.showToast(
+              `Impor v${s.schemaVersion} selesai: +${s.playlistsAdded} playlist, ${s.playlistsMerged} digabung (+${s.playlistEntriesAdded} entri), +${s.favoritesAdded} favorit.`,
+            );
+            this.render();
+          });
           break;
         }
 
@@ -1876,6 +2888,7 @@ class EnwaveApp {
         this.updateLiveTimeDom();
       } else if (inp.dataset.volSlider !== undefined) {
         const v = Number(inp.value);
+        inp.style.setProperty('--seek-pct', `${Math.round(v * 100)}%`);
         this.player.setVolume(v);
         this.syncClient.send({ type: 'SET_VOLUME', payload: { volume: v } });
       } else if (inp.dataset.eqBand !== undefined) {
@@ -1911,7 +2924,7 @@ class EnwaveApp {
       const needsCrop = url.includes('i.ytimg.com') && url.includes('hqdefault');
       return `<img src="${esc(url)}" class="${needsCrop ? 'yt-crop-img' : ''}" alt="" loading="lazy" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='grid';" /><span class="art-fallback-icon" style="display:none;">${fallbackIcon}</span>`;
     }
-    return `<span class="art-fallback-icon">${fallbackIcon}</span>`;
+    return `<span class="art-fallback-icon">${icons.enwaveLogo(32)}</span>`;
   }
 
   private renderEqBars(): string {
@@ -1967,7 +2980,7 @@ class EnwaveApp {
         ]
           .filter(Boolean)
           .join(' · ')
-      : getCategoryLabel(track);
+      : getCategoryLabel(track, isOffline);
 
     const badgeTone = isOffline
       ? 'ok'
@@ -1979,16 +2992,16 @@ class EnwaveApp {
 
     return `
       <div class="track-row ${isPlaying ? 'playing' : ''}">
-        <div class="track-thumb" ${playAction}>
+        <div class="track-thumb" ${playAction} role="button" tabindex="0" aria-label="Putar ${esc(track.title)}">
           ${this.renderArt(track.artworkUrl, icons.music(18))}
         </div>
-        <div class="track-info" ${playAction}>
+        <div class="track-info" ${playAction} role="button" tabindex="0">
           <div class="track-title-line">
             ${isPlaying ? this.renderEqBars() : ''}
-            <div class="track-title">${esc(track.title)}</div>
+            <div class="track-title" title="${esc(track.title)}">${esc(track.title)}</div>
           </div>
           <div class="track-sub">
-            <span>${esc(track.artist)}</span>
+            <span title="${esc(track.artist)}">${esc(track.artist)}</span>
             <span class="badge ${badgeTone}">${esc(specLabel)}</span>
             ${opts?.subtitleExtra ? `<span>· ${esc(opts.subtitleExtra)}</span>` : ''}
           </div>
@@ -1996,167 +3009,40 @@ class EnwaveApp {
         <div class="track-actions">
           <span class="track-dur">${track.isLive ? 'LIVE' : formatDuration(track.durationMs)}</span>
           ${dlBtn}
-          <button class="icon-btn desktop-action" data-action="open-playlist-picker" data-id="${esc(track.id)}" title="Tambah ke Playlist">${icons.listPlus(16)}</button>
-          <button class="icon-btn desktop-action" data-action="queue-track" data-id="${esc(track.id)}" title="Tambah ke Antrean">${icons.plus(16)}</button>
-          <button class="icon-btn desktop-action ${isFav ? 'heart-active' : ''}" data-action="toggle-fav" data-id="${esc(track.id)}" title="Sukai">${icons.heart(16, isFav)}</button>
-          ${
-            opts?.removableFromPlaylist
-              ? `<button class="icon-btn desktop-action danger" data-action="remove-from-playlist" data-id="${esc(track.id)}" title="Hapus dari Playlist">${icons.trash(15)}</button>`
-              : ''
-          }
-          ${
-            opts?.offlineRecord
-              ? `<button class="icon-btn desktop-action danger" data-action="delete-download" data-id="${esc(track.id)}" title="Hapus File Offline">${icons.trash(15)}</button>`
-              : ''
-          }
-          ${
-            track.canDownload && !isOffline && !activeDl
-              ? `<button class="icon-btn mobile-more-btn" data-action="download-track" data-id="${esc(track.id)}" title="Unduh">${icons.download(17)}</button>`
-              : ''
-          }
-          <button class="icon-btn mobile-more-btn" data-action="open-track-sheet" data-id="${esc(track.id)}" data-removable="${opts?.removableFromPlaylist ? '1' : '0'}" data-offline="${opts?.offlineRecord ? '1' : '0'}" title="Opsi Lainnya">${icons.more(18)}</button>
+          <button class="icon-btn ${isFav ? 'heart-active' : ''}" data-action="toggle-fav" data-id="${esc(track.id)}" title="Sukai" aria-label="Sukai">${icons.heart(16, isFav)}</button>
+          <button class="icon-btn more-menu-btn" data-action="open-track-sheet" data-id="${esc(track.id)}" data-removable="${opts?.removableFromPlaylist ? '1' : '0'}" data-offline="${opts?.offlineRecord ? '1' : '0'}" title="Opsi Lainnya (Antrean, Playlist, Unduh)" aria-label="Opsi lainnya">${icons.more(18)}</button>
         </div>
       </div>
     `;
   }
 
   private renderHomeView(): string {
-    const recentTop = this.historyEntries.slice(0, 6);
-
-    const collections = [
-      {
-        slug: 'viral-id',
-        title: 'Viral Indonesia',
-        sub: 'Lagu populer & viral di Indonesia',
-        tag: 'ID',
-        cover: '/covers/spotify-2026.jpg',
-      },
-      {
-        slug: 'viral-global',
-        title: 'Viral Global',
-        sub: 'Hits internasional teratas',
-        tag: 'GLOBAL',
-        cover: '/covers/flac-jazz.jpg',
-      },
-      {
-        slug: 'viral-social',
-        title: 'Trending TikTok & YouTube',
-        sub: 'Ramai di internet saat ini',
-        tag: 'VIRAL',
-        cover: '/covers/dj-tiktok.jpg',
-      },
-      {
-        slug: 'indie-id',
-        title: 'Indie Indonesia',
-        sub: 'Fourtwnty · Hindia · Fiersa Besari',
-        tag: 'INDIE',
-        cover: '/covers/indie-id.jpg',
-      },
+    const catalogPool = [
+      ...(this.catalogCache.get('viral-id')?.tracks ?? []),
+      ...(this.catalogCache.get('indie-id')?.tracks ?? []),
     ];
-
-    return `
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">${getGreeting()}</h1>
-        </div>
-      </div>
-
-      <section class="section-block">
-        <div class="quick-grid">
-          <button class="quick-tile" data-action="open-catalog" data-val="viral-id">
-            <div class="quick-thumb"><img src="/covers/spotify-2026.jpg" alt="" /></div>
-            <span class="quick-label">Viral Indonesia</span>
-          </button>
-          <button class="quick-tile" data-action="open-catalog" data-val="viral-global">
-            <div class="quick-thumb"><img src="/covers/flac-jazz.jpg" alt="" /></div>
-            <span class="quick-label">Viral Global</span>
-          </button>
-          <button class="quick-tile" data-action="open-catalog" data-val="viral-social">
-            <div class="quick-thumb"><img src="/covers/dj-tiktok.jpg" alt="" /></div>
-            <span class="quick-label">Trending TikTok & YT</span>
-          </button>
-          <button class="quick-tile" data-action="nav" data-val="favorites">
-            <div class="quick-thumb tone-rose">${icons.heart(19, true)}</div>
-            <span class="quick-label">Lagu Disukai (${this.favorites.length})</span>
-          </button>
-          <button class="quick-tile" data-action="nav" data-val="downloads">
-            <div class="quick-thumb tone-emerald">${icons.download(19)}</div>
-            <span class="quick-label">Unduhan Offline (${this.offlineTracks.length})</span>
-          </button>
-          <button class="quick-tile" data-action="nav" data-val="recent">
-            <div class="quick-thumb tone-amber">${icons.clock(19)}</div>
-            <span class="quick-label">Terakhir Diputar (${this.historyEntries.length})</span>
-          </button>
-        </div>
-      </section>
-
-      <section class="section-block">
-        <div class="section-head">
-          <h2 class="section-title">Terakhir Diputar</h2>
-          ${
-            this.historyEntries.length > 0
-              ? `<button class="text-link-btn" data-action="nav" data-val="recent">Lihat semua (${this.historyEntries.length})</button>`
-              : ''
-          }
-        </div>
-        ${
-          recentTop.length > 0
-            ? `<div class="card-grid">
-                ${recentTop
-                  .map(
-                    (entry) => `
-                  <button class="media-card" data-action="play-track" data-id="${esc(entry.track.id)}">
-                    <div class="card-cover">
-                      ${this.renderArt(entry.track.artworkUrl, icons.music(28))}
-                      <span class="card-play-fab">${icons.play(16)}</span>
-                    </div>
-                    <div class="card-title">${esc(entry.track.title)}</div>
-                    <div class="card-meta">${esc(entry.track.artist)} · ${esc(formatRelativeTime(entry.lastPlayedAt))}</div>
-                  </button>
-                `,
-                  )
-                  .join('')}
-              </div>`
-            : `<div class="empty-state">Belum ada lagu yang diputar.</div>`
-        }
-      </section>
-
-      <section class="section-block">
-        <div class="section-head">
-          <h2 class="section-title">Tangga Lagu & Koleksi</h2>
-        </div>
-        <div class="card-grid">
-          ${collections
-            .map(
-              (c) => `
-            <button class="media-card" data-action="open-catalog" data-val="${esc(c.slug)}">
-              <div class="card-cover">
-                <img src="${c.cover}" alt="${esc(c.title)}" loading="lazy" />
-                <span class="cover-pill">${c.tag}</span>
-                <span class="card-play-fab">${icons.play(16)}</span>
-              </div>
-              <div class="card-title">${esc(c.title)}</div>
-              <div class="card-meta">${esc(c.sub)}</div>
-            </button>
-          `,
-            )
-            .join('')}
-        </div>
-      </section>
-
-      ${
-        this.radioStations.length > 0
-          ? `<section class="section-block">
-              <div class="section-head">
-                <h2 class="section-title">Radio Live</h2>
-              </div>
-              <div class="track-list">
-                ${this.radioStations.slice(0, 4).map((st) => this.renderTrackRow(st)).join('')}
-              </div>
-            </section>`
-          : ''
-      }
-    `;
+    return renderHomeViewHtml({
+      greeting: getGreeting(),
+      activeTrack: this.syncState.currentTrack,
+      activePositionMs: this.lastKnownPositionMs,
+      isPlaying: this.syncState.isPlaying,
+      activeDurationMs:
+        this.lastKnownDurationMs || this.syncState.currentTrack?.durationMs || 0,
+      history: this.historyEntries,
+      favorites: this.favorites,
+      offlineTracks: this.offlineTracks.map((o) => o.track),
+      catalogPool,
+      forYouCandidates: this.homeForYouCandidates,
+      discoverCandidates: this.homeDiscoverCandidates,
+      onboardingArtists: this.onboardingArtists,
+      onboardingDraft: this.onboardingDraft,
+      onboardingDismissed: this.onboardingDismissed,
+      onboardingExpanded: this.onboardingExpanded,
+      connected: this.connected,
+      radioStations: this.radioStations,
+      renderArt: (url, fallback) => this.renderArt(url, fallback),
+      renderTrackRow: (st) => this.renderTrackRow(st),
+    });
   }
 
   private renderCatalogView(): string {
@@ -2269,6 +3155,16 @@ class EnwaveApp {
     `;
   }
 
+  private getFilteredSearchResults(): TrackItem[] {
+    return this.searchResults.filter((t) => {
+      if (this.searchFilter === 'original') return !isRemixOrMix(t);
+      if (this.searchFilter === 'remix') return isRemixOrMix(t) && !isLongMix(t);
+      if (this.searchFilter === 'mix') return isLongMix(t);
+      if (this.searchFilter === 'downloadable') return t.canDownload || this.offlineIds.has(t.id);
+      return true;
+    });
+  }
+
   private renderSearchView(): string {
     const filters: { id: SearchFilter; label: string }[] = [
       { id: 'all', label: 'Semua' },
@@ -2279,20 +3175,14 @@ class EnwaveApp {
     ];
 
     const browseCatalogs = [
-      { slug: 'viral-id', title: 'Viral Indonesia', sub: 'Populer di Indonesia', tag: 'ID', color: '#1db954' },
+      { slug: 'viral-id', title: 'Viral Indonesia', sub: 'Populer di Indonesia', tag: 'ID', color: '#e4e4e7' },
       { slug: 'viral-global', title: 'Viral Global', sub: 'Tangga lagu dunia', tag: 'GLOBAL', color: '#38bdf8' },
       { slug: 'viral-social', title: 'Trending TikTok & YT', sub: 'Ramai di media sosial', tag: 'VIRAL', color: '#f59e0b' },
       { slug: 'indie-id', title: 'Indie Indonesia', sub: 'Fourtwnty · Hindia · Tulus', tag: 'INDIE', color: '#f43f5e' },
       { slug: 'acoustic-chill', title: 'Acoustic & Chill', sub: 'Akustik, jazz & santai', tag: 'CHILL', color: '#14b8a6' },
     ];
 
-    const filtered = this.searchResults.filter((t) => {
-      if (this.searchFilter === 'original') return !isRemixOrMix(t);
-      if (this.searchFilter === 'remix') return isRemixOrMix(t) && !isLongMix(t);
-      if (this.searchFilter === 'mix') return isLongMix(t);
-      if (this.searchFilter === 'downloadable') return t.canDownload || this.offlineIds.has(t.id);
-      return true;
-    });
+    const filtered = this.getFilteredSearchResults();
 
     // Strict deduplication across all rendered sections so a track NEVER appears twice!
     const shownIds = new Set<string>();
@@ -2345,7 +3235,7 @@ class EnwaveApp {
         </div>
       </div>
 
-      <form id="search-page-form" class="search-form" style="max-width:100%;margin-bottom:16px;">
+      <form id="search-page-form" class="search-form mobile-only-search" style="max-width:100%;margin-bottom:16px;">
         ${icons.search(17)}
         <input id="search-page-input" class="search-input" value="${esc(this.searchQuery)}" placeholder="Cari lagu atau artis..." autocomplete="off" />
         ${
@@ -2399,28 +3289,47 @@ class EnwaveApp {
             </section>
           `
           : `
-            <div class="chip-row">
-              ${filters
-                .map(
-                  (f) =>
-                    `<button class="chip ${this.searchFilter === f.id ? 'active' : ''}" data-action="search-filter" data-val="${f.id}">${f.label}</button>`,
-                )
-                .join('')}
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <div class="chip-row" style="margin-bottom:0;">
+                ${filters
+                  .map(
+                    (f) =>
+                      `<button class="chip ${this.searchFilter === f.id ? 'active' : ''}" data-action="search-filter" data-val="${f.id}">${f.label}</button>`,
+                  )
+                  .join('')}
+              </div>
+              ${
+                filtered.length > 1
+                  ? `<button class="secondary-btn" data-action="play-search-all">${icons.play(14)} Putar semua hasil</button>`
+                  : ''
+              }
             </div>
 
             ${
-              this.searchLoading
+              this.searchLoading && filtered.length === 0
                 ? `<div class="empty-state">Mencari lagu...</div>`
-                : this.searchError
-                  ? `<div class="empty-state">${esc(this.searchError)}</div>`
-                  : filtered.length === 0
+                : this.searchError && filtered.length === 0
+                  ? `<div class="empty-state">
+                      ${esc(this.searchError)}
+                      <div style="margin-top:10px;">
+                        <button class="secondary-btn" data-action="quick-search" data-val="${esc(this.searchQuery)}">Coba Lagi</button>
+                      </div>
+                    </div>`
+                  : filtered.length === 0 && this.searchResults.length > 0 && this.searchFilter !== 'all'
                     ? `<div class="empty-state">
                         Tidak ada hasil pada filter <strong>${esc(filters.find((f) => f.id === this.searchFilter)?.label ?? '')}</strong>.
                         <div style="margin-top:10px;">
-                          <button class="secondary-btn" data-action="search-filter" data-val="all">Tampilkan Semua Hasil</button>
+                          <button class="secondary-btn" data-action="search-filter" data-val="all">Tampilkan Semua Hasil (${this.searchResults.length})</button>
                         </div>
                       </div>`
-                    : `
+                    : filtered.length === 0
+                      ? `<div class="empty-state">Tidak ada lagu yang cocok untuk "${esc(this.searchQuery)}".</div>`
+                      : `
+                      ${
+                        this.searchLoading
+                          ? `<div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">Menampilkan hasil lokal · memuat hasil jaringan…</div>`
+                          : ''
+                      }
                       ${
                         topResult
                           ? `<div class="search-top-grid">
@@ -2428,18 +3337,14 @@ class EnwaveApp {
                                 <div class="section-head"><h2 class="section-title">Hasil Teratas</h2></div>
                                 <div class="top-result-card">
                                   <div class="top-result-art">${this.renderArt(topResult.artworkUrl, icons.music(28))}</div>
-                                  <div class="top-result-title">${esc(topResult.title)}</div>
-                                  <div class="card-meta">${esc(topResult.artist)} · ${esc(getCategoryLabel(topResult))} · ${formatDuration(topResult.durationMs)}</div>
-                                  <div class="top-result-actions">
-                                    <button class="primary-btn" data-action="play-track" data-id="${esc(topResult.id)}">${icons.play(15)} Putar</button>
-                                    <button class="secondary-btn" data-action="download-track" data-id="${esc(topResult.id)}">${icons.download(14)} ${
-                                      this.offlineIds.has(topResult.id)
-                                        ? 'Offline'
-                                        : topResult.canDownload
-                                          ? 'Unduh'
-                                          : 'Cari Unduhan'
-                                    }</button>
-                                    <button class="secondary-btn" data-action="open-playlist-picker" data-id="${esc(topResult.id)}">${icons.listPlus(14)} Playlist</button>
+                                  <div class="top-result-body">
+                                    <div class="top-result-title">${esc(topResult.title)}</div>
+                                    <div class="card-meta">${esc(topResult.artist)} · ${esc(getCategoryLabel(topResult, this.offlineIds.has(topResult.id)))} · ${formatDuration(topResult.durationMs)}</div>
+                                    <div class="top-result-actions">
+                                      <button class="primary-btn" data-action="play-track" data-id="${esc(topResult.id)}">${icons.play(15)} Putar</button>
+                                      <button class="secondary-btn" data-action="play-next-track" data-id="${esc(topResult.id)}">${icons.next(14)} Putar Berikutnya</button>
+                                      <button class="icon-btn" data-action="open-track-sheet" data-id="${esc(topResult.id)}" title="Opsi Lainnya">${icons.more(18)}</button>
+                                    </div>
                                   </div>
                                 </div>
                               </div>
@@ -2666,25 +3571,39 @@ class EnwaveApp {
     if (!cur) {
       return `<div class="empty-state">Belum ada lagu yang diputar.</div>`;
     }
+    const lyricState = resolveLyricsDisplayState({
+      loading: this.lyricsLoading,
+      isLive: Boolean(cur.isLive),
+      syncedCount: this.lyricLines.length,
+      plainLyrics: this.plainLyrics,
+    });
     const offsetMs = this.getLyricOffsetMs(cur.id);
     const offsetSecStr =
       offsetMs === 0 ? 'Sinkron' : `${offsetMs > 0 ? '+' : ''}${(offsetMs / 1000).toFixed(1)}d`;
     const headerHtml = `
       <div class="lyrics-track-head">
         <div class="lyrics-track-title">${esc(cur.title)}</div>
-        <div class="lyrics-track-artist">${esc(cur.artist)}</div>
+        <div class="lyrics-track-artist">${this.artistAndQuality(cur)}</div>
         ${
-          this.lyricLines.length > 0
+          lyricState === 'synced'
             ? `<div class="lyric-sync-bar">
                 <button class="lyric-sync-btn" data-action="lyric-offset" data-val="-500" title="Mundurkan lirik 0.5 detik">−0.5d</button>
                 <button class="lyric-sync-btn ${offsetMs !== 0 ? 'adjusted' : ''}" data-action="lyric-offset" data-val="reset" title="Reset sinkronisasi">${offsetSecStr}</button>
                 <button class="lyric-sync-btn" data-action="lyric-offset" data-val="500" title="Majukan lirik 0.5 detik">+0.5d</button>
               </div>`
-            : ''
+            : lyricState === 'unsynced'
+              ? `<div class="lyrics-unsynced-badge">Lirik tidak sinkron · Gulir manual</div>`
+              : ''
         }
       </div>
     `;
-    if (this.lyricLines.length > 0) {
+    if (lyricState === 'live_radio') {
+      return `${headerHtml}<div class="empty-state" style="border:none;padding:24px 8px;">Lirik tidak tersedia untuk siaran radio langsung.</div>`;
+    }
+    if (lyricState === 'loading') {
+      return `${headerHtml}<div class="empty-state" style="border:none;padding:24px 8px;">Memuat lirik…</div>`;
+    }
+    if (lyricState === 'synced') {
       const cls = fullscreen ? 'fs-lyric-line' : 'lyric-line';
       const linesHtml = this.lyricLines
         .map((line, idx) => {
@@ -2707,17 +3626,115 @@ class EnwaveApp {
           return `<div class="${cls} ${depthCls} ${pastCls}" data-lyric-idx="${idx}" data-action="seek-lyric" data-val="${line.timeMs}">${wordsHtml}</div>`;
         })
         .join('');
-      return `${headerHtml}<div class="lyrics-scroll-stage ${fullscreen ? 'is-fullscreen' : ''}">${linesHtml}</div>`;
+      return `
+        ${headerHtml}
+        <div class="lyrics-scroll-stage ${fullscreen ? 'is-fullscreen' : ''}">${linesHtml}</div>
+        <div class="lyrics-return-wrap">
+          <button class="lyrics-return-btn" data-action="return-active-lyric" style="display:${this.lyricsManualScroll ? 'inline-flex' : 'none'};">Kembali ke baris aktif</button>
+        </div>
+      `;
     }
-    if (this.plainLyrics) {
+    if (lyricState === 'unsynced') {
       return `${headerHtml}<div class="lyrics-scroll-stage ${fullscreen ? 'is-fullscreen' : ''}"><pre class="plain-lyrics-text">${esc(this.plainLyrics)}</pre></div>`;
     }
-    return `${headerHtml}<div class="empty-state" style="border:none;padding:24px 8px;">Lirik tidak tersedia.</div>`;
+    return `${headerHtml}<div class="empty-state" style="border:none;padding:24px 8px;">Lirik belum tersedia untuk lagu ini.</div>`;
+  }
+
+  private saveEqPresetForActiveOutput(presetName: string, bandsDb: number[]): void {
+    try {
+      const out = this.player.getOutputDeviceInfo();
+      const key = normalizeOutputPresetKey(out.id);
+      const raw = localStorage.getItem(STORAGE_EQ_BY_OUTPUT);
+      const map = raw ? (JSON.parse(raw) as Record<string, { presetName: string; bandsDb: number[] }>) : {};
+      map[key] = { presetName, bandsDb };
+      localStorage.setItem(STORAGE_EQ_BY_OUTPUT, JSON.stringify(map));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  private qualityLabel(track: TrackItem): string {
+    const inspected = this.wasMyOutput && this.inspectedTrackId === track.id ? this.inspectedTrackFormat : null;
+    const stream = this.wasMyOutput && this.streamInfo?.trackId === track.id ? this.streamInfo : null;
+    const quality = playbackQuality(inspected ?? stream, track.verifiedCodec, track.verifiedBitrateKbps,
+      stream?.totalBytes, this.mediaDurationMs);
+    return quality || (track.isLive ? 'Radio live' : isPreviewTrack(track) ? 'Cuplikan' :
+      this.offlineIds.has(track.id) ? 'Offline' : 'Streaming');
+  }
+
+  private artistAndQuality(track: TrackItem): string {
+    const quality = this.qualityLabel(track);
+    const description = quality.includes('≈') ? 'Perkiraan bitrate rata-rata file' : 'Kualitas sumber audio';
+    return `<span class="playing-meta"><span class="playing-artist">${esc(track.artist)}</span>
+      <span class="playing-quality" title="${description}">${esc(quality)}</span></span>`;
+  }
+
+  private async inspectOfflineTrackMetadataIfAvailable(track: TrackItem): Promise<void> {
+    if (this.inspectedTrackId === track.id) return;
+    this.inspectedTrackId = track.id;
+    this.inspectedTrackFormat = null;
+    this.player.setInspectedAudioFormat(null);
+    if (!this.offlineIds.has(track.id) && track.source !== 'offline') return;
+    try {
+      const origin = this.syncClient.getServerOrigin().replace(/\/$/, '');
+      const res = await fetch(`${origin}/api/audio/inspect?id=${encodeURIComponent(track.id)}`);
+      if (!res.ok || this.inspectedTrackId !== track.id) return;
+      const fmt = (await res.json()) as InspectedAudioFormat;
+      if (this.inspectedTrackId !== track.id || this.syncState.currentTrack?.id !== track.id || !this.wasMyOutput) return;
+      this.inspectedTrackFormat = fmt;
+      this.player.setInspectedAudioFormat(fmt);
+      this.render();
+    } catch {
+      // keep null (honest unmeasured fallback)
+    }
+  }
+
+  private async refreshRecall(window: RecallWindow): Promise<void> {
+    this.recallLoading = true;
+    this.render();
+    const wire = window === 'days7' ? '7d' : window === 'month' ? 'month' : '30d';
+    try {
+      const summary = await this.syncClient.fetchRecallSummary(wire);
+      if (this.recallWindow === window) {
+        this.recallSummary = summary;
+      }
+    } catch {
+      // keep previous summary
+    } finally {
+      this.recallLoading = false;
+      this.render();
+    }
+  }
+
+  private renderRecallView(): string {
+    return renderRecallViewHtml(this.recallSummary, this.recallWindow, this.recallLoading);
   }
 
   private renderEqAndTimerBlock(): string {
     const bands =
       this.syncState.eq.bandsDb.length === 10 ? this.syncState.eq.bandsDb : EQ_PRESETS.Flat;
+    const cur = this.syncState.currentTrack;
+    if (cur && this.wasMyOutput && cur.id !== this.inspectedTrackId) {
+      void this.inspectOfflineTrackMetadataIfAvailable(cur);
+    }
+    const streamSpec = formatStreamSpecReadout(
+      this.inspectedTrackFormat ?? this.streamInfo,
+      cur?.verifiedCodec,
+      cur?.verifiedBitrateKbps,
+    );
+    const outInfo = this.player.getOutputDeviceInfo();
+    const outputSpec = formatDeviceOutputReadout(outInfo.label, this.player.getOutputSampleRateHz());
+    const normDecision = this.player.getNormalizationDecision();
+    const cfPlan = planCrossfadeTransition({
+      requestedSec: this.crossfadeSec,
+      currentDurationMs: this.lastKnownDurationMs || cur?.durationMs,
+      nextDurationMs: this.syncState.queue[0]?.durationMs ?? this.autoPlayQueue[0]?.durationMs,
+      isLive: Boolean(cur?.isLive),
+      nextIsLive: Boolean(this.syncState.queue[0]?.isLive),
+      sleepEndOfTrack: this.sleepTimerMode === 'end_of_track',
+      deviceHandoff: false,
+      dualSourceSupported: cur?.source !== 'youtube',
+    });
     const sleepOptions: { val: string; label: string }[] = [
       { val: '0', label: 'Off' },
       { val: '15', label: '15m' },
@@ -2731,6 +3748,12 @@ class EnwaveApp {
         ? this.settings.preferredQuality
         : 'max';
     return `
+      <div class="now-card" style="gap:4px;">
+        <div style="font-size:12px;font-weight:700;color:var(--text);">Info Audio Aktual</div>
+        <div style="font-size:11px;color:var(--text-secondary);">Format file/stream: ${esc(streamSpec ?? 'Belum tersedia dari sumber')}</div>
+        <div style="font-size:11px;color:var(--text-secondary);">Keluaran perangkat: ${esc(outputSpec)}</div>
+      </div>
+
       <canvas class="spectrum-canvas" width="280" height="76"></canvas>
 
       <div>
@@ -2748,10 +3771,11 @@ class EnwaveApp {
       </div>
 
       <div>
-        <div class="section-head" style="margin-bottom:8px;">
+        <div class="section-head" style="margin-bottom:4px;">
           <span style="font-size:12px;font-weight:700;color:var(--text-secondary);">Equalizer 10-Band</span>
           <span style="font-size:11px;color:var(--accent);font-weight:700;">${esc(this.syncState.eq.presetName)}</span>
         </div>
+        <div style="font-size:10.5px;color:var(--text-muted);margin-bottom:8px;">Preset tersimpan untuk: ${esc(outInfo.label)}</div>
         <div class="chip-row" style="margin-bottom:10px;">
           ${Object.keys(EQ_PRESETS)
             .map(
@@ -2792,41 +3816,92 @@ class EnwaveApp {
         </div>
       </div>
 
-      <button class="toggle-row" data-action="toggle-crossfade">
-        <span>Crossfade Halus (1.2 dtk)</span>
-        <span class="badge ${this.crossfadeEnabled ? 'ok' : ''}">${this.crossfadeEnabled ? 'ON' : 'OFF'}</span>
+      <button class="toggle-row" data-action="toggle-normalize">
+        <span style="text-align:left;">Normalisasi Volume<br /><span style="font-size:10.5px;color:var(--text-muted);">${esc(normDecision.statusLabel)}</span></span>
+        <span class="badge ${this.volumeNormalizationEnabled ? 'ok' : ''}">${this.volumeNormalizationEnabled ? 'ON' : 'OFF'}</span>
       </button>
+
+      <div>
+        <div class="section-head" style="margin-bottom:6px;">
+          <span style="font-size:12px;font-weight:700;color:var(--text-secondary);">Crossfade (0–12 dtk)</span>
+          <span style="font-family:var(--font-mono);font-size:11px;color:var(--accent);">${this.crossfadeSec === 0 ? '0d · Gapless' : `${this.crossfadeSec}d`}</span>
+        </div>
+        <div style="font-size:10.5px;color:var(--text-muted);margin-bottom:6px;">${esc(cfPlan.label)}</div>
+        <div class="chip-row" style="margin-bottom:6px;">
+          ${[0, 2, 3, 5, 8, 12]
+            .map(
+              (sec) =>
+                `<button class="chip ${this.crossfadeSec === sec ? 'active' : ''}" data-action="set-crossfade-sec" data-val="${sec}" style="height:26px;font-size:11px;padding:0 9px;">${sec === 0 ? '0d · Gapless' : `${sec}d`}</button>`,
+            )
+            .join('')}
+        </div>
+      </div>
 
       <button class="toggle-row" data-action="toggle-autoplay">
         <span>Auto-Play Lagu Serupa</span>
-        <span class="badge ${this.autoPlayEnabled ? 'ok' : ''}">${this.autoPlayEnabled ? 'ON' : 'OFF'}</span>
+        <span class="badge ${this.effectiveAutoPlay ? 'ok' : ''}">${this.effectiveAutoPlay ? 'ON' : 'OFF'}</span>
       </button>
     `;
   }
 
   private renderAutoPlayPreviewBlock(): string {
-    if (!this.autoPlayEnabled || this.autoPlayQueue.length === 0) return '';
+    const lastManual = this.syncState.queue[this.syncState.queue.length - 1] ?? null;
+    const modes: { id: RecommendationMode; label: string }[] = [
+      { id: 'similar', label: 'Senada' },
+      { id: 'balanced', label: 'Seimbang' },
+      { id: 'explore', label: 'Eksplorasi' },
+    ];
+    const stopExplanation = lastManual
+      ? 'Berhenti setelah antrean selesai.'
+      : 'Pemutaran berhenti setelah lagu ini selesai';
+
     return `
-      <div style="margin-top:12px;">
-        <div class="section-head" style="margin-bottom:8px;">
-          <span style="font-size:12px;font-weight:700;color:var(--text-secondary);">Berikutnya (Otomatis)</span>
-        </div>
-        <div class="track-list">
-          ${this.autoPlayQueue
-            .slice(0, 4)
-            .map(
-              (q) => `
-            <div class="track-row" style="grid-template-columns:36px minmax(0,1fr);padding:6px;" data-action="play-track" data-id="${esc(q.id)}">
-              <div class="track-thumb" style="width:36px;height:36px;">${this.renderArt(q.artworkUrl, icons.music(15))}</div>
-              <div class="track-info">
-                <div class="track-title" style="font-size:12.5px;">${esc(q.title)}</div>
-                <div class="track-sub" style="font-size:11px;">${esc(q.artist)}</div>
-              </div>
+      <div class="autoplay-box">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div style="min-width:0;">
+            <div style="font-size:12.5px;font-weight:700;color:var(--text);">Putar otomatis</div>
+            <div style="font-size:11px;color:var(--text-secondary);margin-top:2px;">
+              ${this.effectiveAutoPlay ? 'Aktif · Lagu senada ditambahkan otomatis' : stopExplanation}
             </div>
-          `,
-            )
-            .join('')}
+          </div>
+          <button class="chip ${this.effectiveAutoPlay ? 'active' : ''}" data-action="toggle-autoplay" style="height:26px;font-size:11px;padding:0 10px;">
+            ${this.effectiveAutoPlay ? 'Aktif' : 'Nonaktif'}
+          </button>
         </div>
+        ${
+          this.effectiveAutoPlay
+            ? `<div class="rec-mode-row">
+                ${modes
+                  .map(
+                    (m) =>
+                      `<button class="rec-mode-btn ${this.recommendationMode === m.id ? 'active' : ''}" data-action="set-rec-mode" data-val="${m.id}">${m.label}</button>`,
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+        ${
+          this.effectiveAutoPlay && this.autoPlayQueue.length > 0
+            ? `<div class="track-list">
+                ${this.autoPlayQueue
+                  .slice(0, 5)
+                  .map((q) => {
+                    const reason = this.autoPlayReasons.get(q.id) || 'Lagu serupa';
+                    return `
+                      <div class="track-row" style="grid-template-columns:36px minmax(0,1fr) auto;padding:6px;">
+                        <div class="track-thumb" style="width:36px;height:36px;" data-action="play-track" data-id="${esc(q.id)}" role="button" tabindex="0">${this.renderArt(q.artworkUrl, icons.music(15))}</div>
+                        <div class="track-info" data-action="play-track" data-id="${esc(q.id)}" role="button" tabindex="0">
+                          <div class="track-title" style="font-size:12.5px;">${esc(q.title)} · ${esc(q.artist)}</div>
+                          <div class="queue-reason">${esc(reason)}</div>
+                        </div>
+                        <button class="replace-btn" data-action="replace-autoplay-row" data-id="${esc(q.id)}" title="Ganti rekomendasi ini saja">${icons.refresh(12)} Ganti</button>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>`
+            : ''
+        }
       </div>
     `;
   }
@@ -2857,7 +3932,7 @@ class EnwaveApp {
                         }
                         <div>
                           <div style="font-size:15px;font-weight:700;line-height:1.25;">${esc(cur.title)}</div>
-                          <div class="card-meta" style="margin-top:3px;">${esc(cur.artist)}</div>
+                          <div class="card-meta" style="margin-top:3px;">${this.artistAndQuality(cur)}</div>
                         </div>
                         <div style="display:flex;gap:6px;flex-wrap:wrap;">
                           <button class="mini-action-btn" data-action="download-track" data-id="${esc(cur.id)}">${icons.download(13)} ${
@@ -2876,10 +3951,10 @@ class EnwaveApp {
 
                 <div>
                   <div class="section-head" style="margin-bottom:8px;">
-                    <span style="font-size:12px;font-weight:700;color:var(--text-secondary);">Antrean (${this.syncState.queue.length})</span>
+                    <span style="font-size:12px;font-weight:700;color:var(--text-secondary);">Pilihanmu (${this.syncState.queue.length})</span>
                     ${
                       this.syncState.queue.length > 0
-                        ? `<button class="text-link-btn" data-action="clear-queue">Bersihkan</button>`
+                        ? `<button class="text-link-btn" data-action="clear-queue">Kosongkan</button>`
                         : ''
                     }
                   </div>
@@ -2887,16 +3962,29 @@ class EnwaveApp {
                     this.syncState.queue.length === 0
                       ? `<div class="empty-state" style="padding:14px 10px;">Antrean kosong.</div>`
                       : `<div class="track-list">
-                          ${this.syncState.queue
+                          ${(this.syncState.queueEntries && this.syncState.queueEntries.length === this.syncState.queue.length
+                            ? this.syncState.queueEntries.map((entry, idx) => ({
+                                track: entry.track,
+                                entryId: entry.queueEntryId,
+                                origin: entry.origin,
+                                idx,
+                              }))
+                            : this.syncState.queue.map((q, idx) => ({
+                                track: q,
+                                entryId: '',
+                                origin: 'manual' as const,
+                                idx,
+                              }))
+                          )
                             .map(
-                              (q, idx) => `
+                              ({ track: q, entryId, origin, idx }) => `
                             <div class="track-row" style="grid-template-columns:36px minmax(0,1fr) auto;padding:6px;">
                               <div class="track-thumb" style="width:36px;height:36px;" data-action="play-track" data-id="${esc(q.id)}">${this.renderArt(q.artworkUrl, icons.music(15))}</div>
                               <div class="track-info" data-action="play-track" data-id="${esc(q.id)}">
                                 <div class="track-title" style="font-size:12.5px;">${esc(q.title)}</div>
-                                <div class="track-sub" style="font-size:11px;">${esc(q.artist)}</div>
+                                <div class="track-sub" style="font-size:11px;">${esc(q.artist)}${origin === 'manual' ? ' · Pilihanmu' : ''}</div>
                               </div>
-                              <button class="icon-btn" data-action="remove-queue" data-val="${idx}" title="Hapus dari antrean">${icons.close(14)}</button>
+                              <button class="icon-btn" data-action="remove-queue" data-val="${idx}" ${entryId ? `data-entry-id="${esc(entryId)}"` : ''} title="Hapus dari antrean">${icons.close(14)}</button>
                             </div>
                           `,
                             )
@@ -2937,7 +4025,7 @@ class EnwaveApp {
               ${cur && this.syncState.isPlaying ? this.renderEqBars() : ''}
               <div class="dock-title">${esc(cur?.title ?? 'Siap Memutar')}</div>
             </div>
-            <div class="dock-artist">${cur ? esc(cur.artist) : 'Pilih lagu untuk diputar'}</div>
+            <div class="dock-artist">${cur ? this.artistAndQuality(cur) : 'Pilih lagu untuk diputar'}</div>
           </div>
           ${
             cur
@@ -2951,7 +4039,7 @@ class EnwaveApp {
 
         <div class="dock-center">
           <div class="transport-row">
-            <button class="icon-btn ${this.syncState.shuffle ? 'active' : ''}" data-action="toggle-shuffle" title="Shuffle">${icons.shuffle(16)}</button>
+            <button class="icon-btn ${(this.syncState.shuffleMode ?? (this.syncState.shuffle ? 'standard' : 'off')) !== 'off' ? 'active' : ''}" data-action="toggle-shuffle" title="Acak: ${shuffleModeLabel(this.syncState.shuffleMode ?? (this.syncState.shuffle ? 'standard' : 'off'))}" aria-label="Acak: ${shuffleModeLabel(this.syncState.shuffleMode ?? (this.syncState.shuffle ? 'standard' : 'off'))}">${icons.shuffle(16)}${(this.syncState.shuffleMode ?? 'off') === 'smart' ? '<span style="font-size:9px;font-weight:800;margin-left:2px;">S</span>' : ''}</button>
             <button class="icon-btn" data-action="prev-track" title="Sebelumnya (Shift+P)">${icons.prev(17)}</button>
             <button class="play-circle" data-action="toggle-play" title="Putar / Jeda (Space)">${this.syncState.isPlaying ? icons.pause(18) : icons.play(18)}</button>
             <button class="icon-btn" data-action="next-track" title="Berikutnya (Shift+N)">${icons.next(17)}</button>
@@ -2965,11 +4053,13 @@ class EnwaveApp {
         </div>
 
         <div class="dock-right">
-          <button class="icon-btn ${this.modal === 'lyrics-fullscreen' ? 'active' : ''}" data-action="open-modal" data-val="lyrics-fullscreen" title="Lirik Layar Penuh (L)">${icons.lyrics(17)}</button>
-          <button class="icon-btn ${this.rightTab === 'eq' ? 'active' : ''}" data-action="right-tab" data-val="eq" title="EQ & Sleep Timer">${icons.sliders(17)}</button>
+          <button class="icon-btn ${this.modal === 'lyrics-fullscreen' ? 'active' : ''}" data-action="open-modal" data-val="lyrics-fullscreen" title="Mode Lirik (L)" aria-label="Mode Lirik">${icons.lyrics(17)}</button>
+          <button class="icon-btn ${this.modal === 'focus-player' ? 'active' : ''}" data-action="open-modal" data-val="focus-player" title="Mode Fokus (F)" aria-label="Mode Fokus">${icons.expand(17)}</button>
+          <button class="icon-btn ${this.rightTab === 'eq' && !this.rightPanelCollapsed ? 'active' : ''}" data-action="right-tab" data-val="eq" title="EQ & Sleep Timer" aria-label="EQ dan Timer">${icons.sliders(17)}</button>
+          <button class="icon-btn ${!this.rightPanelCollapsed ? 'active' : ''}" data-action="toggle-right-panel" title="${this.rightPanelCollapsed ? 'Buka Panel Antrean & Lirik' : 'Lipat Panel Kanan'}" aria-label="Lipat atau buka panel kanan">${icons.panelRight(17)}</button>
           <div class="volume-wrap">
-            <button class="icon-btn" data-action="toggle-mute" title="Mute (M)">${this.syncState.volume <= 0.01 ? icons.volumeMute(17) : icons.volume(17)}</button>
-            <input type="range" class="range-slider" min="0" max="1" step="0.02" value="${this.syncState.volume}" data-vol-slider />
+            <button class="icon-btn" data-action="toggle-mute" title="Mute (M)" aria-label="Mute">${this.syncState.volume <= 0.01 ? icons.volumeMute(17) : icons.volume(17)}</button>
+            <input type="range" class="range-slider" style="--seek-pct:${Math.round(this.syncState.volume * 100)}%;" min="0" max="1" step="0.02" value="${this.syncState.volume}" data-vol-slider aria-label="Volume" />
           </div>
         </div>
       </footer>
@@ -2998,7 +4088,7 @@ class EnwaveApp {
                   ${this.syncState.isPlaying ? this.renderEqBars() : ''}
                   <div class="dock-title" style="font-size:13px;">${esc(cur.title)}</div>
                 </div>
-                <div class="dock-artist" style="font-size:11.5px;">${esc(cur.artist)}</div>
+                <div class="dock-artist" style="font-size:11.5px;">${this.artistAndQuality(cur)}</div>
               </div>
               <button class="icon-btn ${isFav ? 'heart-active' : ''}" data-action="toggle-fav" data-id="${esc(cur.id)}">${icons.heart(18, isFav)}</button>
               <button class="icon-btn" data-action="toggle-play" style="color:var(--accent);">${this.syncState.isPlaying ? icons.pause(21) : icons.play(21)}</button>
@@ -3043,7 +4133,7 @@ class EnwaveApp {
                   <div style="font-size:19px;font-weight:800;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(cur.title)}</div>
                   <div style="display:flex;align-items:center;gap:7px;margin-top:4px;flex-wrap:wrap;">
                     <span style="font-size:13px;color:var(--text-secondary);">${esc(cur.artist)}</span>
-                    <span class="badge ${this.offlineIds.has(cur.id) ? 'ok' : cur.source === 'archive_flac' ? 'gold' : ''}" style="font-size:10px;">${esc(getCategoryLabel(cur))}</span>
+                    <span class="badge ${this.offlineIds.has(cur.id) ? 'ok' : cur.source === 'archive_flac' ? 'gold' : ''}" style="font-size:10px;">${esc(this.qualityLabel(cur))}</span>
                   </div>
                 </div>
                 <button class="icon-btn ${isFav ? 'heart-active' : ''}" data-action="toggle-fav" data-id="${esc(cur.id)}">${icons.heart(21, isFav)}</button>
@@ -3122,10 +4212,24 @@ class EnwaveApp {
             <button class="icon-btn" data-action="close-track-sheet">${icons.close(18)}</button>
           </div>
           <button class="sheet-btn" data-action="play-track" data-id="${esc(tr.id)}">${icons.play(18)} Putar Sekarang</button>
+          <button class="sheet-btn" data-action="play-next-track" data-id="${esc(tr.id)}">${icons.next(18)} Putar Berikutnya</button>
+          <button class="sheet-btn" data-action="queue-track" data-id="${esc(tr.id)}">${icons.plus(18)} Tambah ke Antrean</button>
+          ${
+            !tr.isLive
+              ? `<button class="sheet-btn" data-action="start-track-radio" data-id="${esc(tr.id)}">${icons.radio(18)} Radio Lagu</button>
+                 <button class="sheet-btn" data-action="start-artist-radio" data-id="${esc(tr.id)}">${icons.disc(18)} Radio Artis · ${esc(tr.artist)}</button>`
+              : ''
+          }
           <button class="sheet-btn" data-action="download-track" data-id="${esc(tr.id)}">${icons.download(18)} ${isOffline ? 'Sudah Tersimpan Offline' : tr.canDownload ? 'Unduh Offline HD' : 'Cari Versi Unduhan FLAC/Audius'}</button>
           <button class="sheet-btn" data-action="open-playlist-picker" data-id="${esc(tr.id)}">${icons.listPlus(18)} Tambah ke Playlist</button>
-          <button class="sheet-btn" data-action="queue-track" data-id="${esc(tr.id)}">${icons.plus(18)} Tambah ke Antrean</button>
           <button class="sheet-btn" data-action="toggle-fav" data-id="${esc(tr.id)}" style="${isFav ? 'color:var(--rose);' : ''}">${icons.heart(18, isFav)} ${isFav ? 'Hapus dari Disukai' : 'Sukai Lagu'}</button>
+          ${
+            !tr.isLive
+              ? `<button class="sheet-btn" data-action="less-like-this" data-id="${esc(tr.id)}">${icons.refresh(17)} Kurangi lagu seperti ini</button>
+                 <button class="sheet-btn" data-action="less-artist" data-id="${esc(tr.id)}">${icons.ban(17)} Kurangi artis ini</button>`
+              : ''
+          }
+          <button class="sheet-btn" data-action="block-track" data-id="${esc(tr.id)}" style="color:var(--rose);">${icons.ban(18)} Jangan putar lagi</button>
           ${
             this.sheetContext.removableFromPlaylist
               ? `<button class="sheet-btn" data-action="remove-from-playlist" data-id="${esc(tr.id)}" style="color:var(--danger);">${icons.trash(18)} Hapus dari Playlist</button>`
@@ -3145,18 +4249,72 @@ class EnwaveApp {
     if (this.modal === 'none') return '';
 
     if (this.modal === 'lyrics-fullscreen') {
+      const cur = this.syncState.currentTrack;
+      const dur = this.lastKnownDurationMs || cur?.durationMs || 0;
+      const pos = Math.min(this.lastKnownPositionMs, dur || this.lastKnownPositionMs);
+      const pct = dur > 0 ? Math.max(0, Math.min(100, (pos / dur) * 100)) : 0;
       return `
         <div class="fullscreen-overlay ${animateModal ? 'anim-enter-modal' : ''}">
-          <div style="display:flex;align-items:center;justify-content:flex-end;">
-            <button class="secondary-btn" data-action="close-modal">${icons.close(16)} Tutup</button>
+          <div class="overlay-top-bar">
+            <div class="mode-switcher-pill" role="tablist" aria-label="Mode Pemutar">
+              <button class="mode-pill-btn" data-action="set-now-playing-mode" data-val="classic">Klasik</button>
+              <button class="mode-pill-btn active" data-action="set-now-playing-mode" data-val="lyrics">Lirik</button>
+              <button class="mode-pill-btn" data-action="set-now-playing-mode" data-val="focus">Fokus</button>
+            </div>
+            <button class="secondary-btn" data-action="close-modal">${icons.close(16)} Tutup (Esc)</button>
           </div>
           <div class="fs-lyrics-body">${this.renderLyricsBlock(true)}</div>
           <div style="max-width:760px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:10px;">
-            <canvas class="spectrum-canvas" width="760" height="58"></canvas>
+            <div class="seek-row">
+              <span class="time-label" data-live-pos>${formatDuration(pos)}</span>
+              <input type="range" class="range-slider" style="--seek-pct:${pct.toFixed(2)}%;" min="0" max="${dur || 100}" value="${pos}" data-live-seek ${!cur || cur.isLive ? 'disabled' : ''} />
+              <span class="time-label end" data-live-dur>${cur?.isLive ? 'LIVE' : formatDuration(dur || null)}</span>
+            </div>
             <div style="display:flex;align-items:center;justify-content:center;gap:14px;">
-              <button class="icon-btn" data-action="prev-track">${icons.prev(20)}</button>
-              <button class="play-circle" data-action="toggle-play">${this.syncState.isPlaying ? icons.pause(20) : icons.play(20)}</button>
-              <button class="icon-btn" data-action="next-track">${icons.next(20)}</button>
+              <button class="icon-btn" data-action="prev-track" aria-label="Sebelumnya">${icons.prev(20)}</button>
+              <button class="play-circle" data-action="toggle-play" aria-label="${this.syncState.isPlaying ? 'Jeda' : 'Putar'}">${this.syncState.isPlaying ? icons.pause(20) : icons.play(20)}</button>
+              <button class="icon-btn" data-action="next-track" aria-label="Berikutnya">${icons.next(20)}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (this.modal === 'focus-player') {
+      const cur = this.syncState.currentTrack;
+      const isFav = cur ? this.favoriteIds.has(cur.id) : false;
+      const dur = this.lastKnownDurationMs || cur?.durationMs || 0;
+      const pos = Math.min(this.lastKnownPositionMs, dur || this.lastKnownPositionMs);
+      const pct = dur > 0 ? Math.max(0, Math.min(100, (pos / dur) * 100)) : 0;
+      return `
+        <div class="fullscreen-overlay focus-overlay ${animateModal ? 'anim-enter-modal' : ''}">
+          <div class="overlay-top-bar">
+            <button class="secondary-btn" data-action="set-now-playing-mode" data-val="classic">${icons.close(16)} Keluar Fokus (Esc)</button>
+            <div class="mode-switcher-pill" role="tablist" aria-label="Mode Pemutar">
+              <button class="mode-pill-btn" data-action="set-now-playing-mode" data-val="classic">Klasik</button>
+              <button class="mode-pill-btn" data-action="set-now-playing-mode" data-val="lyrics">Lirik</button>
+              <button class="mode-pill-btn active" data-action="set-now-playing-mode" data-val="focus">Fokus</button>
+            </div>
+          </div>
+          <div class="focus-stage">
+            <div class="focus-art">${this.renderArt(cur?.artworkUrl, icons.music(52))}</div>
+            <div class="focus-meta">
+              <div class="focus-title">${esc(cur?.title ?? 'Belum ada lagu')}</div>
+              <div class="focus-artist">${cur ? this.artistAndQuality(cur) : ''}</div>
+            </div>
+            <div class="focus-controls">
+              <div class="seek-row">
+                <span class="time-label" data-live-pos>${formatDuration(pos)}</span>
+                <input type="range" class="range-slider" style="--seek-pct:${pct.toFixed(2)}%;" min="0" max="${dur || 100}" value="${pos}" data-live-seek ${!cur || cur.isLive ? 'disabled' : ''} />
+                <span class="time-label end" data-live-dur>${cur?.isLive ? 'LIVE' : formatDuration(dur || null)}</span>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:center;gap:18px;margin-top:8px;">
+                ${cur ? `<button class="icon-btn ${isFav ? 'heart-active' : ''}" data-action="toggle-fav" data-id="${esc(cur.id)}" aria-label="Sukai">${icons.heart(20, isFav)}</button>` : ''}
+                <button class="icon-btn" data-action="prev-track" aria-label="Sebelumnya">${icons.prev(22)}</button>
+                <button class="play-circle lg" data-action="toggle-play" aria-label="${this.syncState.isPlaying ? 'Jeda' : 'Putar'}">${this.syncState.isPlaying ? icons.pause(24) : icons.play(24)}</button>
+                <button class="icon-btn" data-action="next-track" aria-label="Berikutnya">${icons.next(22)}</button>
+                <button class="icon-btn" data-action="set-now-playing-mode" data-val="lyrics" aria-label="Buka Lirik">${icons.lyrics(19)}</button>
+              </div>
             </div>
           </div>
         </div>
@@ -3259,7 +4417,18 @@ class EnwaveApp {
               <input class="text-input" name="serverUrl" value="${esc(this.syncClient.getServerOrigin())}" />
             </label>
             <div style="font-size:11.5px;color:var(--text-muted);line-height:1.5;">
-              Shortcut Desktop: <code>Space</code> Play/Pause · <code>Ctrl+K</code> Cari · <code>←/→</code> Seek ±5s · <code>Shift+N/P</code> Next/Prev · <code>L</code> Lirik · <code>M</code> Mute.
+              Shortcut Desktop: <code>Space</code> Play/Pause · <code>Ctrl+K</code> Cari · <code>←/→</code> Seek ±5s · <code>Shift+N/P</code> Next/Prev · <code>L</code> Lirik · <code>F</code> Fokus · <code>M</code> Mute.
+            </div>
+            <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:12px;font-weight:700;color:var(--text-primary);">Pustaka &amp; Cache Sementara</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="secondary-btn" data-action="export-library-json">Ekspor JSON v1</button>
+                <button type="button" class="secondary-btn" data-action="import-library-json">Impor JSON v1</button>
+                <button type="button" class="secondary-btn" data-action="clear-temp-cache">Bersihkan Cache (${this.catalogCache.size})</button>
+              </div>
+              <div style="font-size:11px;color:var(--text-muted);">
+                Ekspor tidak menyertakan API key, token, atau path lokal. Bersihkan cache tidak menghapus unduhan offline.
+              </div>
             </div>
             <button type="submit" class="primary-btn">Simpan Pengaturan</button>
           </form>
@@ -3313,9 +4482,11 @@ class EnwaveApp {
                 ? this.renderRecentSection(true)
                 : this.view === 'downloads'
                   ? this.renderDownloadsSection(true)
-                  : this.view === 'playlist-detail'
-                    ? this.renderPlaylistDetailView()
-                    : this.renderLibraryView();
+                  : this.view === 'recall'
+                    ? this.renderRecallView()
+                    : this.view === 'playlist-detail'
+                      ? this.renderPlaylistDetailView()
+                      : this.renderLibraryView();
 
     const tintClass =
       this.view === 'home' || this.view === 'catalog'
@@ -3332,10 +4503,10 @@ class EnwaveApp {
 
     this.root.innerHTML = `
       <div class="app-shell">
-        <div class="workspace">
+        <div class="workspace ${this.rightPanelCollapsed ? 'right-collapsed' : ''}">
           <aside class="sidebar">
             <div class="brand-row">
-              <div class="brand-mark">EN</div>
+              <div class="brand-mark">${icons.enwaveLogo(30)}</div>
               <div class="brand-name">ENWave</div>
             </div>
 
@@ -3343,9 +4514,10 @@ class EnwaveApp {
               <button class="nav-btn ${this.view === 'home' || this.view === 'catalog' ? 'active' : ''}" data-action="nav" data-val="home">${icons.home(18)}<span>Beranda</span></button>
               <button class="nav-btn ${this.view === 'search' ? 'active' : ''}" data-action="nav" data-val="search">${icons.search(18)}<span>Cari</span></button>
               <button class="nav-btn ${this.view === 'library' ? 'active' : ''}" data-action="nav" data-val="library">${icons.library(18)}<span>Pustaka</span></button>
-              <button class="nav-btn ${this.view === 'favorites' ? 'active' : ''}" data-action="nav" data-val="favorites">${icons.heart(17, this.view === 'favorites')}<span>Lagu Disukai</span><span class="nav-count">${this.favorites.length}</span></button>
-              <button class="nav-btn ${this.view === 'recent' ? 'active' : ''}" data-action="nav" data-val="recent">${icons.clock(18)}<span>Terakhir Diputar</span><span class="nav-count">${this.historyEntries.length}</span></button>
-              <button class="nav-btn ${this.view === 'downloads' ? 'active' : ''}" data-action="nav" data-val="downloads">${icons.download(17)}<span>Unduhan Offline</span><span class="nav-count">${this.offlineTracks.length}</span></button>
+              <button class="nav-btn ${this.view === 'favorites' ? 'active' : ''}" data-action="nav" data-val="favorites">${icons.heart(17, this.view === 'favorites')}<span>Lagu Disukai</span>${this.favorites.length > 0 ? `<span class="nav-count">${this.favorites.length}</span>` : ''}</button>
+              <button class="nav-btn ${this.view === 'recent' ? 'active' : ''}" data-action="nav" data-val="recent">${icons.clock(18)}<span>Terakhir Diputar</span>${this.historyEntries.length > 0 ? `<span class="nav-count">${this.historyEntries.length}</span>` : ''}</button>
+              <button class="nav-btn ${this.view === 'downloads' ? 'active' : ''}" data-action="nav" data-val="downloads">${icons.download(17)}<span>Unduhan Offline</span>${this.offlineTracks.length > 0 ? `<span class="nav-count">${this.offlineTracks.length}</span>` : ''}</button>
+              <button class="nav-btn ${this.view === 'recall' ? 'active' : ''}" data-action="nav" data-val="recall">${icons.sliders(17)}<span>Recall</span></button>
             </nav>
 
             <div class="sidebar-divider"></div>
@@ -3399,7 +4571,7 @@ class EnwaveApp {
           <main class="main-col">
             <header class="topbar">
               <div class="mobile-brand-inline">
-                <div class="brand-mark" style="width:26px;height:26px;font-size:11.5px;">EN</div>
+                <div class="brand-mark" style="width:26px;height:26px;">${icons.enwaveLogo(26)}</div>
                 <span class="brand-name" style="font-size:15.5px;">ENWave</span>
               </div>
 
@@ -3419,6 +4591,7 @@ class EnwaveApp {
                   <span class="${this.connected ? 'dot-live' : 'dot-offline'}"></span>
                   <span>${this.syncState.devices.length > 1 ? `${this.syncState.devices.length} Perangkat` : 'Perangkat'}</span>
                 </button>
+                <button class="icon-btn ${!this.rightPanelCollapsed ? 'active' : ''}" data-action="toggle-right-panel" title="${this.rightPanelCollapsed ? 'Buka Panel Kanan' : 'Lipat Panel Kanan'}" aria-label="Panel Kanan">${icons.panelRight(18)}</button>
                 <button class="icon-btn" data-action="open-modal" data-val="settings" title="Pengaturan">${icons.settings(18)}</button>
               </div>
             </header>

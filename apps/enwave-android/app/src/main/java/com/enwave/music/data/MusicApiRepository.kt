@@ -3,6 +3,7 @@ package com.enwave.music.data
 import com.enwave.music.model.AudioQuality
 import com.enwave.music.model.CatalogDetail
 import com.enwave.music.model.LyricsResult
+import com.enwave.music.model.RecordingKind
 import com.enwave.music.model.TasteProfile
 import com.enwave.music.model.TrackItem
 import com.enwave.music.model.TrackSource
@@ -123,12 +124,15 @@ class MusicApiRepository(
                 val downloadUrl = if (isDownloadable) "$base/v1/tracks/$id/download?app_name=ENWave" else null
                 val releaseDate = t.optString("release_date", "").ifBlank { t.optString("created_at", "") }
                 val releaseYear = MetadataSanitizer.extractYear(releaseDate)
-                val kind = MetadataSanitizer.classifyTrackKind(title, artist, durationMs)
+                val recKind = MetadataSanitizer.classifyRecordingKind(title, artist, durationMs)
+                val kind = recKind.displayLabel
+                val region = RecommendationEngine.detectRegion(title, artist)
+                val workKey = MetadataSanitizer.computeWorkKey(title, artist)
                 val formatLabel = when {
-                    kind == "Mix Panjang" -> "320 kbps · Mix"
-                    isVerified -> "320 kbps · Studio"
-                    isDownloadable -> "320 kbps · Unduh"
-                    else -> "320 kbps"
+                    recKind == RecordingKind.LONG_MIX -> "Audius · Mix"
+                    isVerified -> "Audius · Terverifikasi"
+                    isDownloadable -> "Audius · Unduh"
+                    else -> "Streaming"
                 }
                 val mood = t.optString("mood", "").takeIf { it.isNotBlank() && !t.isNull("mood") }
                 out.add(
@@ -148,7 +152,13 @@ class MusicApiRepository(
                         fileExt = "mp3",
                         category = kind,
                         releaseYear = releaseYear,
-                        qualityScore = qualityScore
+                        qualityScore = qualityScore,
+                        rawTitle = rawTitle,
+                        rawUploader = rawArtist,
+                        sourceId = id,
+                        recordingKind = recKind,
+                        region = region,
+                        workKey = workKey
                     )
                 )
             }
@@ -198,7 +208,10 @@ class MusicApiRepository(
                 val directUrl = "https://archive.org/download/$identifier/$encodedName"
                 val durationMs = f.optString("length", "").toDoubleOrNull()?.let { (it * 1000.0).toLong() }
                 if (durationMs != null && durationMs < 30_000L) continue
-                val kind = MetadataSanitizer.classifyTrackKind(title, artist, durationMs)
+                val recKind = MetadataSanitizer.classifyRecordingKind(title, artist, durationMs)
+                val kind = recKind.displayLabel
+                val region = RecommendationEngine.detectRegion(title, artist)
+                val workKey = MetadataSanitizer.computeWorkKey(title, artist)
                 val archiveQualityScore = when {
                     isFlac -> 95
                     bitrateKbps != null && bitrateKbps >= 256 -> 84
@@ -216,13 +229,21 @@ class MusicApiRepository(
                         streamUrl = directUrl,
                         downloadUrl = directUrl,
                         canDownload = true,
-                        formatLabel = if (isFlac) "FLAC Lossless" else if (bitrateKbps != null) "MP3 ${bitrateKbps}k" else "Archive MP3",
+                        formatLabel = if (isFlac) "FLAC Lossless" else if (bitrateKbps != null) "MP3 ${bitrateKbps} kbps" else "Archive MP3",
                         durationMs = durationMs,
                         isLive = false,
                         fileExt = ext,
                         category = kind,
                         releaseYear = releaseYear,
-                        qualityScore = archiveQualityScore
+                        qualityScore = archiveQualityScore,
+                        rawTitle = title,
+                        rawUploader = artist,
+                        sourceId = "$identifier/$name",
+                        recordingKind = recKind,
+                        region = region,
+                        workKey = workKey,
+                        verifiedBitrateKbps = bitrateKbps,
+                        verifiedCodec = if (isFlac) "FLAC" else "MP3"
                     )
                 )
             }
@@ -270,6 +291,8 @@ class MusicApiRepository(
                         durationMs = null,
                         isLive = true,
                         fileExt = null,
+                        verifiedCodec = codec.takeUnless { it == "AUDIO" || it.isBlank() },
+                        verifiedBitrateKbps = bitrate.takeIf { it > 0 },
                         category = "Radio Live",
                         releaseYear = null
                     )
@@ -376,13 +399,37 @@ class MusicApiRepository(
                 if (matchedTokens < minNeeded) return null
                 if (matchedTokens == tokens.size) score += 100
 
-                score += when (track.category ?: "Original") {
-                    "Original" -> 125
-                    "Cover / Versi" -> 55
-                    "Remix / DJ" -> 35
-                    "Mix Panjang" -> 15
-                    "Playlist" -> 20
-                    else -> 0
+                val wantsCover = MetadataSanitizer.hasToken(tokens, "cover", "karaoke")
+                val wantsLive = MetadataSanitizer.hasToken(tokens, "live", "unplugged")
+                val wantsAcoustic = MetadataSanitizer.hasToken(tokens, "acoustic", "akustik")
+                val wantsRemix = MetadataSanitizer.hasToken(tokens, "remix", "dj", "slowed", "reverb", "koplo")
+                val trackKind = if (track.recordingKind != RecordingKind.UNKNOWN) {
+                    track.recordingKind
+                } else {
+                    MetadataSanitizer.classifyRecordingKind(
+                        title = track.title,
+                        artist = track.artist,
+                        durationMs = track.durationMs,
+                        isPlaylist = track.streamUrl.startsWith("playlist:"),
+                        isPreview = track.source == TrackSource.ITUNES_PREVIEW,
+                        explicitCategory = track.category
+                    )
+                }
+
+                score += when {
+                    wantsCover && trackKind == RecordingKind.COVER -> 145
+                    wantsLive && trackKind == RecordingKind.LIVE -> 145
+                    wantsAcoustic && trackKind == RecordingKind.ACOUSTIC -> 145
+                    wantsRemix && trackKind == RecordingKind.REMIX -> 145
+                    else -> when (track.category ?: "Original") {
+                        "Original" -> 125
+                        "Cover / Versi" -> 55
+                        "Remix / DJ" -> 35
+                        "Mix Panjang" -> 15
+                        "Playlist" -> 20
+                        "Cuplikan 30 dtk" -> -20
+                        else -> 0
+                    }
                 }
 
                 val isFlac = track.fileExt.equals("flac", true) ||
@@ -426,17 +473,41 @@ class MusicApiRepository(
             tracks: List<TrackItem>,
             quality: AudioQuality = AudioQuality.MAX
         ): List<TrackItem> {
-            val seen = HashSet<String>()
-            val deduped = tracks.filter { t ->
-                val key = "${MetadataSanitizer.normalizeText(t.title)}::${MetadataSanitizer.normalizeText(t.artist)}::${t.source}"
-                seen.add(key)
+            val normalizedPreviews = tracks.map { t ->
+                if (t.source == TrackSource.ITUNES_PREVIEW) {
+                    t.copy(
+                        category = "Cuplikan 30 dtk",
+                        formatLabel = "Cuplikan 30 dtk",
+                        recordingKind = RecordingKind.PREVIEW
+                    )
+                } else {
+                    t
+                }
             }
-            return deduped
+            val relevant = normalizedPreviews
                 .mapNotNull { t -> scoreTrackRelevance(query, t, quality)?.let { it to t } }
                 .sortedWith(
-                    compareByDescending<Pair<Int, TrackItem>> { it.second.source != TrackSource.ITUNES_PREVIEW }
-                        .thenByDescending { it.first }
+                    compareByDescending<Pair<Int, TrackItem>> {
+                        it.second.source != TrackSource.ITUNES_PREVIEW && it.second.recordingKind != RecordingKind.PREVIEW
+                    }.thenByDescending { it.first }
                 )
+
+            // Group duplicate uploads of the same recording within each source tier AFTER relevance filtering
+            val groupedByRecKey = LinkedHashMap<String, Pair<Int, TrackItem>>()
+            for ((sc, t) in relevant) {
+                val recKey = "${MetadataSanitizer.computeRecordingKey(t)}::${t.source.wireValue}"
+                val existing = groupedByRecKey[recKey]
+                if (existing == null) {
+                    groupedByRecKey[recKey] = sc to t
+                } else if (existing.second.id != t.id) {
+                    val merged = existing.second.copy(
+                        alternateSourceIds = (existing.second.alternateSourceIds + t.id).distinct()
+                    )
+                    groupedByRecKey[recKey] = existing.first to merged
+                }
+            }
+
+            return groupedByRecKey.values
                 .take(35)
                 .map { it.second }
         }
@@ -853,14 +924,17 @@ class MusicApiRepository(
         }
     }
 
-    suspend fun recommendNextTracks(
+    suspend fun recommendNextTracksDetailed(
         seed: TrackItem,
         excludedIds: Set<String>,
         excludedNormTitles: Set<String>,
+        excludedWorkKeys: Set<String> = emptySet(),
+        localLibrary: List<TrackItem> = emptyList(),
         quality: AudioQuality = AudioQuality.MAX,
         limit: Int = 6,
-        tasteProfile: TasteProfile = TasteProfile.EMPTY
-    ): List<TrackItem> = coroutineScope {
+        tasteProfile: TasteProfile = TasteProfile.EMPTY,
+        mode: com.enwave.music.model.RecommendationMode = com.enwave.music.model.RecommendationMode.BALANCED
+    ): List<RankedRecommendation> = coroutineScope {
         val recSeed = RecommendationSeed(
             trackId = seed.id,
             title = seed.title,
@@ -872,55 +946,120 @@ class MusicApiRepository(
             seed.title, seed.artist, seed.category, seed.durationMs
         )
 
-        // 1. Dynamic similar-artist graph (Deezer public API, no key required)
         val (_, cleanSeedArtist) = MetadataSanitizer.cleanTitleForLyrics(seed.title, seed.artist)
         val dynamicPeers = fetchSimilarArtists(cleanSeedArtist, limit = 4)
 
-        // 2. Blend dynamic similar artists + top positive taste artists + vibe continuity queries
-        val querySet = LinkedHashSet<String>()
+        val relatedQueries = LinkedHashSet<String>()
         if (cleanSeedArtist.isNotBlank() && !MetadataSanitizer.isJunkArtistName(cleanSeedArtist)) {
-            querySet.add(cleanSeedArtist)
+            relatedQueries.add(cleanSeedArtist)
         }
-        dynamicPeers.take(3).forEach { querySet.add(it) }
-        tasteProfile.artistScores.entries
-            .filter { it.value >= 2.5f }
-            .sortedByDescending { it.value }
-            .take(1)
-            .forEach { querySet.add(it.key) }
-        RecommendationEngine.buildContinuityQueries(recSeed, vibe).forEach { querySet.add(it) }
-        val queries = querySet.take(5)
+        dynamicPeers.take(3).forEach { relatedQueries.add(it) }
+        RecommendationEngine.buildContinuityQueries(recSeed, vibe).forEach { relatedQueries.add(it) }
 
-        val jobs = queries.map { q ->
-            async {
-                val qNorm = MetadataSanitizer.normalizeText(q)
-                val qTokens = qNorm.split(' ').filter { it.length >= 3 }
-                fun matchesQuery(t: TrackItem): Boolean {
-                    if (qTokens.isEmpty()) return true
-                    val hay = "${MetadataSanitizer.normalizeText(t.title)} ${MetadataSanitizer.normalizeText(t.artist)}"
-                    val hayWords = hay.split(' ')
-                    return hay.contains(qNorm) || qTokens.all { tok -> tok in hayWords }
-                }
-                val results = searchAudius(q, limit = 16).filter { matchesQuery(it) }.toMutableList()
-                if ((vibe == TrackVibe.JAZZ_ACOUSTIC || vibe == TrackVibe.LOFI_CHILL) &&
-                    quality != AudioQuality.STANDARD &&
-                    results.size < 4
-                ) {
-                    results.addAll(searchArchiveFlac(q))
-                }
-                results
+        val sessionQuery = tasteProfile.recentSessionArtists.firstOrNull {
+            it != MetadataSanitizer.extractPrimaryArtist(seed.artist)
+        } ?: tasteProfile.artistScores.entries
+            .filter { it.value >= 2.0f }
+            .sortedByDescending { it.value }
+            .firstOrNull()?.key
+
+        val explorationQuery = RecommendationEngine.explorationQueryFor(vibe, recSeed)
+
+        suspend fun queryTracks(q: String): List<TrackItem> {
+            val qNorm = MetadataSanitizer.normalizeText(q)
+            val qTokens = qNorm.split(' ').filter { it.length >= 3 }
+            fun matchesQuery(t: TrackItem): Boolean {
+                if (qTokens.isEmpty()) return true
+                val hay = "${MetadataSanitizer.normalizeText(t.title)} ${MetadataSanitizer.normalizeText(t.artist)}"
+                val hayWords = hay.split(' ')
+                return hay.contains(qNorm) || qTokens.all { tok -> tok in hayWords }
             }
+            val results = searchAudius(q, limit = 16).filter { matchesQuery(it) }.toMutableList()
+            if ((vibe == TrackVibe.JAZZ_ACOUSTIC || vibe == TrackVibe.LOFI_CHILL) &&
+                quality != AudioQuality.STANDARD &&
+                results.size < 4
+            ) {
+                results.addAll(searchArchiveFlac(q))
+            }
+            return results
         }
-        val pool = jobs.awaitAll().flatten()
-        RecommendationEngine.rankRecommendations(
+
+        val relatedJobs = relatedQueries.take(4).map { q -> async { queryTracks(q) } }
+        val sessionJob = async { if (!sessionQuery.isNullOrBlank()) queryTracks(sessionQuery) else emptyList() }
+        val exploreJob = async { if (explorationQuery.isNotBlank()) queryTracks(explorationQuery) else emptyList() }
+
+        val pool = mutableListOf<RecommendationCandidate>()
+        relatedJobs.awaitAll().flatten().forEach {
+            pool.add(RecommendationCandidate(it, CandidateOrigin.RELATED_ARTIST))
+        }
+        localLibrary.forEach {
+            pool.add(RecommendationCandidate(it, CandidateOrigin.LOCAL_LIBRARY))
+        }
+        sessionJob.await().forEach {
+            pool.add(RecommendationCandidate(it, CandidateOrigin.SESSION_CONTEXT))
+        }
+        exploreJob.await().forEach {
+            pool.add(RecommendationCandidate(it, CandidateOrigin.EXPLORATION))
+        }
+
+        val ranked = RecommendationEngine.rankRecommendationsDetailed(
             seed = recSeed,
             seedVibe = vibe,
             candidates = pool,
             excludedIds = excludedIds,
             excludedNormTitles = excludedNormTitles,
+            excludedWorkKeys = excludedWorkKeys,
             limit = limit,
-            tasteProfile = tasteProfile
-        )
+            tasteProfile = tasteProfile,
+            mode = mode
+        ).toMutableList()
+
+        // Uniform-filtered fallback path when primary pool is sparse
+        if (ranked.size < limit.coerceAtMost(3)) {
+            val fallbackSlug = if (RecommendationEngine.isIndonesianTrack(seed.title, seed.artist)) {
+                "viral-id"
+            } else {
+                "viral-global"
+            }
+            val cat = getCatalog(fallbackSlug, quality)
+            val combinedExcl = excludedIds + ranked.map { it.track.id }
+            val combinedWorks = excludedWorkKeys + ranked.map {
+                it.track.workKey?.takeIf { w -> w.isNotBlank() }
+                    ?: MetadataSanitizer.computeWorkKey(it.track.title, it.track.artist)
+            }
+            val fbCandidates = cat.tracks.map { RecommendationCandidate(it, CandidateOrigin.FALLBACK) }
+            ranked.addAll(
+                RecommendationEngine.rankRecommendationsDetailed(
+                    seed = recSeed,
+                    seedVibe = vibe,
+                    candidates = fbCandidates,
+                    excludedIds = combinedExcl,
+                    excludedNormTitles = excludedNormTitles,
+                    excludedWorkKeys = combinedWorks,
+                    limit = (limit - ranked.size).coerceAtLeast(0),
+                    tasteProfile = tasteProfile,
+                    mode = mode
+                )
+            )
+        }
+        ranked
     }
+
+    suspend fun recommendNextTracks(
+        seed: TrackItem,
+        excludedIds: Set<String>,
+        excludedNormTitles: Set<String>,
+        quality: AudioQuality = AudioQuality.MAX,
+        limit: Int = 6,
+        tasteProfile: TasteProfile = TasteProfile.EMPTY
+    ): List<TrackItem> = recommendNextTracksDetailed(
+        seed = seed,
+        excludedIds = excludedIds,
+        excludedNormTitles = excludedNormTitles,
+        quality = quality,
+        limit = limit,
+        tasteProfile = tasteProfile
+    ).map { it.track }
 
     suspend fun fetchLyrics(
         title: String,

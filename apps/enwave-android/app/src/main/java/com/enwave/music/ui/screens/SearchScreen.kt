@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,6 +29,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,6 +68,7 @@ fun SearchScreen(
     filter: SearchFilter,
     results: List<TrackItem>,
     searching: Boolean,
+    searchError: String? = null,
     searchHistory: List<String>,
     currentTrackId: String?,
     isPlaying: Boolean,
@@ -76,9 +80,11 @@ fun SearchScreen(
     onFilterChange: (SearchFilter) -> Unit,
     onRemoveHistory: (String) -> Unit,
     onOpenCatalog: (String) -> Unit,
-    onPlayFromList: (List<TrackItem>, Int) -> Unit,
+    onPlayTrack: (TrackItem) -> Unit,
+    onPlayAllResults: (List<TrackItem>) -> Unit,
     onToggleFavorite: (TrackItem) -> Unit,
-    onMoreTrack: (TrackItem) -> Unit
+    onMoreTrack: (TrackItem) -> Unit,
+    onAddToQueue: ((TrackItem) -> Unit)? = null
 ) {
     val focusManager = LocalFocusManager.current
 
@@ -171,7 +177,7 @@ fun SearchScreen(
                     ) {
                         Text(
                             text = f.label,
-                            color = if (selected) Color.Black else EnwaveColors.TextPrimary,
+                            color = if (selected) EnwaveColors.OnAccent else EnwaveColors.TextPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -279,6 +285,52 @@ fun SearchScreen(
                         CircularProgressIndicator(color = EnwaveColors.Accent)
                     }
                 }
+            } else if (searchError != null && filtered.isEmpty()) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 42.dp, horizontal = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = searchError,
+                            color = EnwaveColors.TextSecondary,
+                            fontSize = 14.sp
+                        )
+                        Button(
+                            onClick = { onSubmitSearch(query) },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = EnwaveColors.OnAccent)
+                        ) {
+                            Text("Coba Lagi", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            } else if (filtered.isEmpty() && results.isNotEmpty() && filter != SearchFilter.ALL) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 42.dp, horizontal = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "Tidak ada hasil pada filter \"${filter.label}\".",
+                            color = EnwaveColors.TextSecondary,
+                            fontSize = 14.sp
+                        )
+                        Button(
+                            onClick = { onFilterChange(SearchFilter.ALL) },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = EnwaveColors.OnAccent)
+                        ) {
+                            Text("Tampilkan Semua (${results.size})", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             } else if (filtered.isEmpty()) {
                 item {
                     Box(
@@ -295,16 +347,71 @@ fun SearchScreen(
                     }
                 }
             } else {
-                // Featured Top Result
+                if (searching) {
+                    item(key = "progressive_loading_banner") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = EnwaveColors.Accent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Menampilkan hasil lokal · memuat hasil jaringan…",
+                                color = EnwaveColors.TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+                // Featured Top Result + Explicit "Putar semua hasil" action
                 val top = filtered.first()
+                val fullResultCount = filtered.count { it.source != com.enwave.music.model.TrackSource.ITUNES_PREVIEW }
                 item {
-                    Text(
-                        text = "Hasil Terbaik",
-                        color = EnwaveColors.TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Hasil Terbaik",
+                            color = EnwaveColors.TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (fullResultCount > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(EnwaveColors.SurfaceElevated)
+                                    .border(1.dp, EnwaveColors.Border, RoundedCornerShape(18.dp))
+                                    .clickable { onPlayAllResults(filtered) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    tint = EnwaveColors.Emerald,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Putar semua hasil",
+                                    color = EnwaveColors.Emerald,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -312,7 +419,7 @@ fun SearchScreen(
                             .clip(RoundedCornerShape(16.dp))
                             .background(EnwaveColors.SurfaceElevated)
                             .border(1.dp, EnwaveColors.Border, RoundedCornerShape(16.dp))
-                            .clickable { onPlayFromList(filtered, 0) }
+                            .clickable { onPlayTrack(top) }
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -342,18 +449,17 @@ fun SearchScreen(
                                 .size(44.dp)
                                 .clip(CircleShape)
                                 .background(EnwaveColors.Accent)
-                                .clickable { onPlayFromList(filtered, 0) },
+                                .clickable { onPlayTrack(top) },
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Putar", tint = Color.Black, modifier = Modifier.size(26.dp))
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Putar", tint = EnwaveColors.OnAccent, modifier = Modifier.size(26.dp))
                         }
                     }
                     Spacer(Modifier.height(12.dp))
                 }
 
-                // Remaining results
-                itemsIndexed(filtered.drop(1), key = { idx, track -> "sr_${idx}_${track.id}" }) { dropIdx, track ->
-                    val idx = dropIdx + 1
+                // Remaining results (tapping a single result plays ONLY that song)
+                itemsIndexed(filtered.drop(1), key = { idx, track -> "sr_${idx}_${track.id}" }) { _, track ->
                     TrackRow(
                         track = track,
                         isCurrentTrack = currentTrackId == track.id,
@@ -361,9 +467,10 @@ fun SearchScreen(
                         isFavorite = track.id in favoriteIds,
                         isDownloaded = track.id in downloadedIds,
                         downloadProgress = downloadsMap[track.id],
-                        onClick = { onPlayFromList(filtered, idx) },
+                        onClick = { onPlayTrack(track) },
                         onFavoriteClick = { onToggleFavorite(track) },
-                        onMoreClick = { onMoreTrack(track) }
+                        onMoreClick = { onMoreTrack(track) },
+                        onSwipeToQueue = onAddToQueue?.let { cb -> { cb(track) } }
                     )
                 }
             }

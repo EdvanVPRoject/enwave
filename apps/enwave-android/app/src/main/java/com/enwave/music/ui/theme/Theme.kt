@@ -12,25 +12,28 @@ import androidx.compose.ui.unit.sp
 
 object EnwaveColors {
     val Background = Color(0xFF000000)
-    val Surface = Color(0xFF0E0E11)
-    val SurfaceElevated = Color(0xFF16161B)
-    val SurfaceHigh = Color(0xFF1F1F26)
-    val Border = Color(0xFF26262E)
-    val Accent = Color(0xFF1DB954)
-    val Emerald = Color(0xFF4ADE80)
+    val Surface = Color(0xFF101010)
+    val SurfaceElevated = Color(0xFF141414)
+    val SurfaceHigh = Color(0xFF1A1A1A)
+    val Border = Color(0xFF242424)
+    // Pure black & monochrome studio palette (WCAG AAA contrast)
+    val Accent = Color(0xFFFFFFFF)
+    val AccentViolet = Color(0xFFD4D4D4)
+    val OnAccent = Color(0xFF000000)
+    val Emerald = Color(0xFFFAFAFA)
     val Amber = Color(0xFFF59E0B)
     val Rose = Color(0xFFF43F5E)
-    val Cyan = Color(0xFF38BDF8)
+    val Cyan = Color(0xFFD4D4D4)
     val TextPrimary = Color(0xFFFAFAFA)
-    val TextSecondary = Color(0xFFA1A1AA)
-    val TextMuted = Color(0xFF71717A)
+    val TextSecondary = Color(0xFFA1A1A1)
+    val TextMuted = Color(0xFF737373)
 }
 
 private val EnwaveColorScheme = darkColorScheme(
     primary = EnwaveColors.Accent,
-    onPrimary = Color.Black,
-    secondary = EnwaveColors.Emerald,
-    onSecondary = Color.Black,
+    onPrimary = EnwaveColors.OnAccent,
+    secondary = EnwaveColors.AccentViolet,
+    onSecondary = EnwaveColors.OnAccent,
     background = EnwaveColors.Background,
     onBackground = EnwaveColors.TextPrimary,
     surface = EnwaveColors.Surface,

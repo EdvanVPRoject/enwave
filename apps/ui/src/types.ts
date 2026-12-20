@@ -6,6 +6,13 @@ export type TrackSource =
   | 'youtube'
   | 'offline';
 
+export interface AudioFeatureHint {
+  tempoBpm?: number | null;
+  energy?: number | null;
+  source?: string | null;
+  algorithmVersion?: number | null;
+}
+
 export interface TrackItem {
   id: string;
   source: TrackSource;
@@ -22,6 +29,17 @@ export interface TrackItem {
   fileExt: string | null;
   category?: string | null;
   releaseYear?: number | null;
+  rawTitle?: string | null;
+  rawUploader?: string | null;
+  sourceId?: string | null;
+  recordingKind?: string | null;
+  region?: string | null;
+  workKey?: string | null;
+  alternateSourceIds?: string[];
+  verifiedBitrateKbps?: number | null;
+  verifiedCodec?: string | null;
+  credibilityScore?: number | null;
+  audioFeatures?: AudioFeatureHint | null;
 }
 
 export interface OfflineTrackRecord {
@@ -66,6 +84,16 @@ export interface EqSettings {
 }
 
 export type RepeatMode = 'off' | 'all' | 'one';
+export type ShuffleMode = 'off' | 'standard' | 'smart' | 'flow';
+export type QueueOrigin = 'manual' | 'collection' | 'autoplay';
+export type RecommendationMode = 'similar' | 'balanced' | 'explore';
+
+export interface QueueEntry {
+  queueEntryId: string;
+  track: TrackItem;
+  origin: QueueOrigin;
+  reason?: string | null;
+}
 
 export interface PlaylistSummary {
   id: string;
@@ -90,6 +118,15 @@ export interface PlayHistoryEntry {
   playCount: number;
 }
 
+export interface PendingHandoff {
+  handoffId: string;
+  fromDeviceId?: string | null;
+  targetDeviceId: string;
+  positionMs: number;
+  wasPlaying: boolean;
+  requestedAtMs: number;
+}
+
 export interface SyncState {
   activeOutputDeviceId: string | null;
   currentTrack: TrackItem | null;
@@ -98,11 +135,23 @@ export interface SyncState {
   updatedAtEpochMs: number;
   volume: number;
   queue: TrackItem[];
+  queueEntries?: QueueEntry[];
+  queueGeneration?: number;
   devices: DeviceInfo[];
   eq: EqSettings;
   shuffle?: boolean;
+  shuffleMode?: ShuffleMode;
   repeatMode?: RepeatMode;
   historyStack?: TrackItem[];
+  sessionId?: string;
+  stateSeq?: number;
+  playbackRevision?: number;
+  currentOrigin?: QueueEntry['origin'];
+  sessionKind?: string;
+  sessionSeedLabel?: string | null;
+  recommendationMode?: RecommendationMode;
+  pendingHandoff?: PendingHandoff | null;
+  handoffStatusMessage?: string | null;
 }
 
 export interface AppSettings {

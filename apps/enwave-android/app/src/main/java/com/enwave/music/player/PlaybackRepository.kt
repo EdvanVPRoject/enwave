@@ -5,8 +5,11 @@ import android.content.Intent
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.enwave.music.model.EqSettings
+import com.enwave.music.model.PlaybackSessionKind
 import com.enwave.music.model.PlaybackState
+import com.enwave.music.model.RecommendationMode
 import com.enwave.music.model.RepeatMode
+import com.enwave.music.model.ShuffleMode
 import com.enwave.music.model.SleepTimerOption
 import com.enwave.music.model.TrackItem
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,6 +52,31 @@ class PlaybackController(private val appContext: Context) {
         _state.value = newState
     }
 
+    /**
+     * Hydrates UI state with a locally restored PAUSED session on cold launch without starting
+     * ForegroundService or playing any spontaneous audio (PRD A2).
+     */
+    fun seedRestoredPausedState(plan: RestoredSessionPlan) {
+        if (serviceRef?.get() != null) return
+        if (_state.value.currentTrack != null) return
+        _state.value = _state.value.copy(
+            currentTrack = plan.activeTrack,
+            isPlaying = false,
+            isBuffering = false,
+            positionMs = plan.positionMs,
+            durationMs = plan.durationMs,
+            queue = plan.entries.map { it.track },
+            queueEntries = plan.entries,
+            currentIndex = plan.currentIndex,
+            shuffleEnabled = plan.shuffleMode != "off",
+            shuffleMode = ShuffleMode.fromWire(plan.shuffleMode),
+            repeatMode = plan.repeatMode,
+            autoPlayEnabled = plan.autoPlayEnabled,
+            recommendationMode = plan.recommendationMode,
+            errorMessage = plan.warningMessage
+        )
+    }
+
     private fun runOnService(startForeground: Boolean = true, block: (EnwavePlaybackService) -> Unit) {
         val svc = serviceRef?.get()
         if (svc != null) {
@@ -74,8 +102,23 @@ class PlaybackController(private val appContext: Context) {
         }
     }
 
+    internal fun prepareIncomingHandoff(handoffId: String) {
+        runOnService {
+            val sync = com.enwave.music.EnwaveApplication.instance.desktopSync
+            val latest = sync.syncState.value
+            if (latest.pendingHandoff?.handoffId == handoffId) {
+                sync.onRemoteStateReceived?.invoke(latest)
+            }
+        }
+    }
+
     fun playTrack(track: TrackItem, startPositionMs: Long = 0L) {
         runOnService(startForeground = true) { it.playSingleTrack(track, startPositionMs) }
+    }
+
+    fun playSearchResults(tracks: List<TrackItem>, startIndex: Int = 0, shuffle: Boolean = false) {
+        if (tracks.isEmpty()) return
+        runOnService(startForeground = true) { it.playSearchResults(tracks, startIndex, shuffle) }
     }
 
     fun playQueue(tracks: List<TrackItem>, startIndex: Int = 0, shuffle: Boolean = false) {
@@ -83,8 +126,61 @@ class PlaybackController(private val appContext: Context) {
         runOnService(startForeground = true) { it.playTrackList(tracks, startIndex, shuffle) }
     }
 
-    fun addToQueue(track: TrackItem) {
-        runOnService(startForeground = false) { it.enqueueTrack(track) }
+    fun startWave(
+        seedTrack: TrackItem,
+        initialTracks: List<TrackItem> = emptyList(),
+        onCollectionReplaced: ((Int) -> Unit)? = null
+    ) {
+        runOnService(startForeground = true) {
+            it.startAlgorithmicSession(
+                kind = PlaybackSessionKind.WAVE,
+                seedTrack = seedTrack,
+                seedLabel = "Wave Personal",
+                initialTracks = initialTracks,
+                preserveCurrentIfSameTrack = false,
+                onCollectionReplaced = onCollectionReplaced
+            )
+        }
+    }
+
+    fun startTrackRadio(
+        seedTrack: TrackItem,
+        initialTracks: List<TrackItem> = emptyList(),
+        onCollectionReplaced: ((Int) -> Unit)? = null
+    ) {
+        runOnService(startForeground = true) {
+            it.startAlgorithmicSession(
+                kind = PlaybackSessionKind.TRACK_RADIO,
+                seedTrack = seedTrack,
+                seedLabel = "Radio · ${seedTrack.title}",
+                initialTracks = initialTracks,
+                preserveCurrentIfSameTrack = true,
+                onCollectionReplaced = onCollectionReplaced
+            )
+        }
+    }
+
+    fun startArtistRadio(
+        artistName: String,
+        seedTrack: TrackItem,
+        initialTracks: List<TrackItem> = emptyList(),
+        onCollectionReplaced: ((Int) -> Unit)? = null
+    ) {
+        runOnService(startForeground = true) {
+            it.startAlgorithmicSession(
+                kind = PlaybackSessionKind.ARTIST_RADIO,
+                seedTrack = seedTrack,
+                seedLabel = "Radio · $artistName",
+                seedArtistName = artistName,
+                initialTracks = initialTracks,
+                preserveCurrentIfSameTrack = false,
+                onCollectionReplaced = onCollectionReplaced
+            )
+        }
+    }
+
+    fun addToQueue(track: TrackItem, onEnqueued: ((String?) -> Unit)? = null) {
+        runOnService(startForeground = false) { it.enqueueTrack(track, onEnqueued) }
     }
 
     fun playNextInQueue(track: TrackItem) {
@@ -93,6 +189,22 @@ class PlaybackController(private val appContext: Context) {
 
     fun removeFromQueue(absoluteIndex: Int) {
         runOnService(startForeground = false) { it.removeQueueIndex(absoluteIndex) }
+    }
+
+    fun removeQueueEntry(queueEntryId: String) {
+        runOnService(startForeground = false) { it.removeQueueEntry(queueEntryId) }
+    }
+
+    fun setRecommendationMode(mode: RecommendationMode) {
+        runOnService(startForeground = false) { it.setRecommendationMode(mode) }
+    }
+
+    fun replaceAutoPlayEntry(queueEntryId: String) {
+        runOnService(startForeground = false) { it.replaceAutoPlayEntry(queueEntryId) }
+    }
+
+    fun restoreLastClearedUpcoming() {
+        runOnService(startForeground = false) { it.restoreLastClearedUpcoming() }
     }
 
     fun clearUpcomingQueue() {
@@ -127,6 +239,10 @@ class PlaybackController(private val appContext: Context) {
         runOnService(startForeground = false) { it.toggleShuffle() }
     }
 
+    fun setShuffleMode(mode: ShuffleMode) {
+        runOnService(startForeground = false) { it.setShuffleMode(mode) }
+    }
+
     fun cycleRepeatMode() {
         runOnService(startForeground = false) { it.cycleRepeatMode() }
     }
@@ -137,6 +253,18 @@ class PlaybackController(private val appContext: Context) {
 
     fun setAutoPlayEnabled(enabled: Boolean) {
         runOnService(startForeground = false) { it.setAutoPlayEnabled(enabled) }
+    }
+
+    fun setCrossfadeEnabled(enabled: Boolean) {
+        runOnService(startForeground = false) { it.setCrossfadeEnabled(enabled) }
+    }
+
+    fun setCrossfadeSec(seconds: Int) {
+        runOnService(startForeground = false) { it.setCrossfadeSec(seconds) }
+    }
+
+    fun setVolumeNormalizationEnabled(enabled: Boolean) {
+        runOnService(startForeground = false) { it.setVolumeNormalizationEnabled(enabled) }
     }
 
     fun applyEq(eq: EqSettings) {
@@ -157,5 +285,9 @@ class PlaybackController(private val appContext: Context) {
 
     fun clearError() {
         _state.value = _state.value.copy(errorMessage = null)
+    }
+
+    fun retryCurrentTrack() {
+        runOnService(startForeground = true) { it.retryCurrentTrack() }
     }
 }

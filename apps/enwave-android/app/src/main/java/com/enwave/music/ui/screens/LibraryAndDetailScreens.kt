@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shuffle
@@ -77,6 +78,7 @@ fun LibraryScreen(
     onOpenFavorites: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenHistory: () -> Unit,
+    onOpenRecall: () -> Unit = {},
     onOpenPlaylist: (String) -> Unit,
     onCreatePlaylist: (String) -> Unit,
     onDeletePlaylist: (String) -> Unit
@@ -133,10 +135,17 @@ fun LibraryScreen(
                 )
                 LibrarySummaryRow(
                     icon = Icons.Rounded.History,
-                    accent = Color(0xFFA78BFA),
+                    accent = EnwaveColors.TextPrimary,
                     title = "Terakhir Diputar",
                     subtitle = "$historyCount lagu di riwayat",
                     onClick = onOpenHistory
+                )
+                LibrarySummaryRow(
+                    icon = Icons.Rounded.GraphicEq,
+                    accent = EnwaveColors.TextPrimary,
+                    title = "EnWave Recall",
+                    subtitle = "Statistik dengar lokal (7 hari, 30 hari, bulanan)",
+                    onClick = onOpenRecall
                 )
             }
         }
@@ -224,7 +233,7 @@ fun LibraryScreen(
                             showCreateDialog = false
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = Color.Black)
+                    colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = EnwaveColors.OnAccent)
                 ) {
                     Text("Buat", fontWeight = FontWeight.Bold)
                 }
@@ -285,7 +294,8 @@ fun CatalogDetailScreen(
     onBack: () -> Unit,
     onPlayAll: (List<TrackItem>, Int, Boolean) -> Unit,
     onToggleFavorite: (TrackItem) -> Unit,
-    onMoreTrack: (TrackItem) -> Unit
+    onMoreTrack: (TrackItem) -> Unit,
+    onAddToQueue: ((TrackItem) -> Unit)? = null
 ) {
     LazyColumn(
         modifier = Modifier
@@ -297,11 +307,7 @@ fun CatalogDetailScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color(0xFF0F2D1D), EnwaveColors.Background)
-                        )
-                    )
+                    .background(EnwaveColors.Surface)
                     .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
                 Column {
@@ -349,7 +355,7 @@ fun CatalogDetailScreen(
                         Button(
                             onClick = { if (tracks.isNotEmpty()) onPlayAll(tracks, 0, false) },
                             enabled = tracks.isNotEmpty(),
-                            colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = Color.Black),
+                            colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = EnwaveColors.OnAccent),
                             shape = RoundedCornerShape(24.dp),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -391,7 +397,8 @@ fun CatalogDetailScreen(
                     downloadProgress = downloadsMap[track.id],
                     onClick = { onPlayAll(tracks, idx, false) },
                     onFavoriteClick = { onToggleFavorite(track) },
-                    onMoreClick = { onMoreTrack(track) }
+                    onMoreClick = { onMoreTrack(track) },
+                    onSwipeToQueue = onAddToQueue?.let { cb -> { cb(track) } }
                 )
             }
         }
@@ -413,6 +420,7 @@ fun SimpleTrackCollectionScreen(
     onPlayAll: (List<TrackItem>, Int, Boolean) -> Unit,
     onToggleFavorite: (TrackItem) -> Unit,
     onMoreTrack: (TrackItem) -> Unit,
+    onAddToQueue: ((TrackItem) -> Unit)? = null,
     extraTrailing: (@Composable (TrackItem) -> Unit)? = null
 ) {
     LazyColumn(
@@ -434,7 +442,7 @@ fun SimpleTrackCollectionScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = { onPlayAll(tracks, 0, false) },
-                            colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = Color.Black),
+                            colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = EnwaveColors.OnAccent),
                             shape = RoundedCornerShape(24.dp),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -480,6 +488,7 @@ fun SimpleTrackCollectionScreen(
                     onClick = { onPlayAll(tracks, idx, false) },
                     onFavoriteClick = { onToggleFavorite(track) },
                     onMoreClick = { onMoreTrack(track) },
+                    onSwipeToQueue = onAddToQueue?.let { cb -> { cb(track) } },
                     trailingExtra = extraTrailing?.let { { it(track) } }
                 )
             }
@@ -498,7 +507,8 @@ fun DownloadsDetailScreen(
     onPlayAll: (List<TrackItem>, Int, Boolean) -> Unit,
     onToggleFavorite: (TrackItem) -> Unit,
     onMoreTrack: (TrackItem) -> Unit,
-    onDeleteOffline: (String) -> Unit
+    onDeleteOffline: (String) -> Unit,
+    onAddToQueue: ((TrackItem) -> Unit)? = null
 ) {
     val totalMb = remember(records) {
         val bytes = records.sumOf { it.fileSizeBytes }
@@ -521,6 +531,7 @@ fun DownloadsDetailScreen(
         onPlayAll = onPlayAll,
         onToggleFavorite = onToggleFavorite,
         onMoreTrack = onMoreTrack,
+        onAddToQueue = onAddToQueue,
         extraTrailing = { track ->
             IconButton(onClick = { onDeleteOffline(track.id) }, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Rounded.DeleteOutline, contentDescription = "Hapus Offline", tint = EnwaveColors.TextMuted, modifier = Modifier.size(19.dp))
@@ -541,7 +552,8 @@ fun PlaylistDetailScreen(
     onPlayAll: (List<TrackItem>, Int, Boolean) -> Unit,
     onToggleFavorite: (TrackItem) -> Unit,
     onMoreTrack: (TrackItem) -> Unit,
-    onRemoveFromPlaylist: (String, String) -> Unit
+    onRemoveFromPlaylist: (String, String) -> Unit,
+    onAddToQueue: ((TrackItem) -> Unit)? = null
 ) {
     val pl = playlist
     SimpleTrackCollectionScreen(
@@ -558,6 +570,7 @@ fun PlaylistDetailScreen(
         onPlayAll = onPlayAll,
         onToggleFavorite = onToggleFavorite,
         onMoreTrack = onMoreTrack,
+        onAddToQueue = onAddToQueue,
         extraTrailing = if (pl != null) {
             { track ->
                 IconButton(onClick = { onRemoveFromPlaylist(pl.id, track.id) }, modifier = Modifier.size(34.dp)) {
@@ -579,7 +592,8 @@ fun HistoryDetailScreen(
     onBack: () -> Unit,
     onPlayAll: (List<TrackItem>, Int, Boolean) -> Unit,
     onToggleFavorite: (TrackItem) -> Unit,
-    onMoreTrack: (TrackItem) -> Unit
+    onMoreTrack: (TrackItem) -> Unit,
+    onAddToQueue: ((TrackItem) -> Unit)? = null
 ) {
     val tracks = remember(entries) { entries.map { it.track } }
     SimpleTrackCollectionScreen(
@@ -595,6 +609,7 @@ fun HistoryDetailScreen(
         onBack = onBack,
         onPlayAll = onPlayAll,
         onToggleFavorite = onToggleFavorite,
-        onMoreTrack = onMoreTrack
+        onMoreTrack = onMoreTrack,
+        onAddToQueue = onAddToQueue
     )
 }

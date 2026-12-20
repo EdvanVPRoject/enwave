@@ -33,12 +33,12 @@ class EnwaveApplication : Application() {
         val deviceId = database.getOrCreateDeviceId()
         val settings = database.loadSettings()
         desktopSync = DesktopSyncClient(api.okHttpClient, deviceId, settings.deviceName)
+        playbackController = PlaybackController(this)
+        wearSync = WearSyncBridge(this, database)
+        desktopSync.onHandoffNeedsPlayer = { id -> playbackController.prepareIncomingHandoff(id) }
         if (settings.desktopSyncUrl.isNotBlank()) {
             desktopSync.configure(settings.desktopSyncUrl, settings.deviceName)
         }
-
-        playbackController = PlaybackController(this)
-        wearSync = WearSyncBridge(this, database)
     }
 
     companion object {

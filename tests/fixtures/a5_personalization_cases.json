@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "description": "Shared deterministic A5 personalization test fixture consumed by both Kotlin (Android) and Rust (Core) tests.",
+  "adaptiveConfig": {
+    "evaluationWindowValidAutoPlay": 10,
+    "maxDeltaPerEvaluation": 1,
+    "minNewArtistSamples": 2,
+    "decreaseRejectRateThreshold": 0.60,
+    "increasePositiveRateThreshold": 0.70,
+    "modeTargetsPer10": {
+      "similar": { "base": 1, "min": 0, "max": 2 },
+      "balanced": { "base": 2, "min": 1, "max": 3 },
+      "explore": { "base": 4, "min": 2, "max": 5 }
+    }
+  },
+  "sessionInactivityBoundaryMs": 1800000,
+  "scenarios": {
+    "empty_profile": {
+      "seed": { "id": "seed:h1", "title": "Evaluasi", "artist": "Hindia", "category": "Original", "durationMs": 195000 },
+      "candidates": [
+        { "id": "c1", "title": "Mangu", "artist": "Fourtwnty", "durationMs": 240000, "qualityScore": 84, "source": "audius" },
+        { "id": "c2", "title": "Rehat", "artist": "Kunto Aji", "durationMs": 230000, "qualityScore": 82, "source": "audius" },
+        { "id": "c3", "title": "Untitled Signal 99", "artist": "Obscure Studio", "durationMs": 200000, "qualityScore": 75, "source": "audius" }
+      ]
+    },
+    "mood_shift_edm_to_indie": {
+      "nowMs": 1750000000000,
+      "longTermArtistScores": { "martin garrix": 8.0, "calvin harris": 7.5, "alan walker": 6.5 },
+      "longTermVibeScores": { "ELECTRONIC": 6.0 },
+      "sessionsDesc": [
+        { "trackId": "s1", "artist": "Nadin Amizah", "vibe": "INDIE_ID", "origin": "manual", "activePlayedMs": 180000, "durationMs": 210000, "endReason": "completed", "endedAtMs": 1749999700000 },
+        { "trackId": "s2", "artist": "Kunto Aji", "vibe": "INDIE_ID", "origin": "manual", "activePlayedMs": 195000, "durationMs": 220000, "endReason": "completed", "endedAtMs": 1749999400000 },
+        { "trackId": "s3", "artist": "Hindia", "vibe": "INDIE_ID", "origin": "manual", "activePlayedMs": 170000, "durationMs": 195000, "endReason": "completed", "endedAtMs": 1749999100000 },
+        { "trackId": "s_old", "artist": "Martin Garrix", "vibe": "ELECTRONIC", "origin": "collection", "activePlayedMs": 180000, "durationMs": 195000, "endReason": "completed", "endedAtMs": 1749995000000 }
+      ],
+      "seed": { "id": "s1", "title": "Bertaut", "artist": "Nadin Amizah", "category": "Original", "durationMs": 210000 },
+      "candidates": [
+        { "id": "edm1", "title": "Animals", "artist": "Martin Garrix", "category": "Electronic", "durationMs": 205000, "qualityScore": 86, "source": "audius" },
+        { "id": "edm2", "title": "Summer", "artist": "Calvin Harris", "category": "Electronic", "durationMs": 220000, "qualityScore": 85, "source": "audius" },
+        { "id": "indie1", "title": "Secukupnya", "artist": "Hindia", "category": "Original", "durationMs": 205000, "qualityScore": 84, "source": "audius" },
+        { "id": "indie2", "title": "Pilu Membiru", "artist": "Kunto Aji", "category": "Original", "durationMs": 235000, "qualityScore": 83, "source": "audius" },
+        { "id": "indie3", "title": "Zona Nyaman", "artist": "Fourtwnty", "category": "Original", "durationMs": 245000, "qualityScore": 82, "source": "audius" }
+      ]
+    },
+    "cross_batch_repetition": {
+      "seed": { "id": "seed:cb", "title": "Evaluasi", "artist": "Hindia", "category": "Original", "durationMs": 200000 },
+      "candidates": [
+        { "id": "f1", "title": "Mangu", "artist": "Fourtwnty", "durationMs": 220000, "qualityScore": 88, "source": "audius" },
+        { "id": "f2", "title": "Zona Nyaman", "artist": "Fourtwnty", "durationMs": 230000, "qualityScore": 87, "source": "audius" },
+        { "id": "f3", "title": "Aku Tenang", "artist": "Fourtwnty", "durationMs": 210000, "qualityScore": 86, "source": "audius" },
+        { "id": "k1", "title": "Rehat", "artist": "Kunto Aji", "durationMs": 235000, "qualityScore": 85, "source": "audius" },
+        { "id": "k2", "title": "Pilu Membiru", "artist": "Kunto Aji", "durationMs": 225000, "qualityScore": 84, "source": "audius" },
+        { "id": "n1", "title": "Bertaut", "artist": "Nadin Amizah", "durationMs": 240000, "qualityScore": 83, "source": "audius" },
+        { "id": "s1", "title": "Amin Paling Serius", "artist": "Sal Priadi", "durationMs": 215000, "qualityScore": 82, "source": "audius" },
+        { "id": "p1", "title": "Akad", "artist": "Payung Teduh", "durationMs": 220000, "qualityScore": 81, "source": "audius" },
+        { "id": "d1", "title": "Berdistraksi", "artist": "Danilla", "durationMs": 210000, "qualityScore": 80, "source": "audius" },
+        { "id": "fl1", "title": "Sementara", "artist": "Float", "durationMs": 215000, "qualityScore": 79, "source": "audius" },
+        { "id": "fb1", "title": "Runtuh", "artist": "Fiersa Besari", "durationMs": 225000, "qualityScore": 78, "source": "audius" }
+      ]
+    },
+    "sparse_catalog": {
+      "seed": { "id": "seed:sp", "title": "Evaluasi", "artist": "Hindia", "category": "Original", "durationMs": 200000 },
+      "blockedTrackId": "sp_blocked",
+      "coolingDownTrackId": "sp_cooldown",
+      "candidates": [
+        { "id": "sp1", "title": "Secukupnya", "artist": "Hindia", "durationMs": 205000, "qualityScore": 85, "source": "audius" },
+        { "id": "sp2", "title": "Rumah Ke Rumah", "artist": "Hindia", "durationMs": 220000, "qualityScore": 84, "source": "audius" },
+        { "id": "sp3", "title": "Membasuh", "artist": "Hindia", "durationMs": 230000, "qualityScore": 83, "source": "audius" },
+        { "id": "sp4", "title": "Besok Mungkin Kita Sampai", "artist": "Hindia", "durationMs": 210000, "qualityScore": 82, "source": "audius" },
+        { "id": "sp_blocked", "title": "Diblokir Pengguna", "artist": "Tulus", "durationMs": 210000, "qualityScore": 95, "source": "audius" },
+        { "id": "sp_cooldown", "title": "Stream Gagal", "artist": "Fourtwnty", "durationMs": 210000, "qualityScore": 95, "source": "audius" },
+        { "id": "sp_preview", "title": "Cuplikan", "artist": "Bernadya", "durationMs": 30000, "qualityScore": 95, "source": "itunes_preview" },
+        { "id": "sp_live", "title": "Radio FM Live", "artist": "Live Radio", "durationMs": 0, "qualityScore": 95, "source": "radio_flac", "isLive": true }
+      ]
+    },
+    "lookalike_artist_names": {
+      "seed": { "id": "seed:la", "title": "Hati-Hati di Jalan", "artist": "Tulus", "category": "Original", "durationMs": 240000 },
+      "likedArtist": "Noah",
+      "softPenalizedArtist": "Noah Kahan",
+      "candidates": [
+        { "id": "noah_id", "title": "Separuh Aku", "artist": "Noah", "durationMs": 250000, "qualityScore": 82, "source": "audius" },
+        { "id": "noah_kahan", "title": "Stick Season", "artist": "Noah Kahan", "durationMs": 182000, "qualityScore": 82, "source": "audius" }
+      ]
+    },
+    "feedback_and_adaptive": {
+      "repeatedRejectsWindow": [
+        { "isNewArtist": true, "satisfied": false, "rejected": true, "failed": false },
+        { "isNewArtist": true, "satisfied": false, "rejected": true, "failed": false },
+        { "isNewArtist": true, "satisfied": false, "rejected": true, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false }
+      ],
+      "positiveNewArtistsWindow": [
+        { "isNewArtist": true, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": true, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": true, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false },
+        { "isNewArtist": false, "satisfied": true, "rejected": false, "failed": false }
+      ],
+      "networkFailuresWindow": [
+        { "isNewArtist": true, "satisfied": false, "rejected": false, "failed": true },
+        { "isNewArtist": true, "satisfied": false, "rejected": false, "failed": true },
+        { "isNewArtist": true, "satisfied": false, "rejected": false, "failed": true }
+      ]
+    }
+  }
+}

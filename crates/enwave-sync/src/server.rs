@@ -8,7 +8,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use enwave_core::{
     AppSettings, CatalogAndRecsService, DownloadManager, EnwaveStore, OnlineSearchService,
-    RecommendationSeed, TrackItem,
+    RecommendationSeed, SavedPlaybackSession, TrackItem,
 };
 use futures_util::{SinkExt, StreamExt};
 use qrcode::render::svg;
@@ -51,7 +51,8 @@ impl AppContext {
         let catalog = CatalogAndRecsService::new();
         let downloader =
             DownloadManager::new(store.clone(), search.clone(), cfg.downloads_dir.clone());
-        let room = SyncRoom::new();
+        let saved_session = store.load_playback_session().ok().flatten();
+        let room = SyncRoom::new_with_restored_session(saved_session);
 
         // Forward download progress events onto the WebSocket sync bus
         let mut rx = downloader.subscribe();
@@ -95,9 +96,16 @@ pub fn build_router(ctx: Arc<AppContext>, ui_dist_dir: Option<PathBuf>) -> Route
         )
         .route("/api/offline/file", get(stream_offline_file))
         .route("/api/offline/artwork", get(get_offline_artwork))
+        .route("/api/audio/inspect", get(inspect_offline_audio))
         .route("/api/proxy-stream", get(proxy_online_stream))
         .route("/api/favorites", get(list_favorites))
         .route("/api/favorites/toggle", post(toggle_favorite))
+        .route("/api/signals/session", post(record_listening_session_api))
+        .route("/api/signals/block", post(block_track_api).delete(unblock_track_api))
+        .route("/api/signals/feedback", post(record_soft_feedback_api))
+        .route("/api/signals/failure", post(record_source_failure_api))
+        .route("/api/recall", get(get_recall_api).delete(clear_recall_api))
+        .route("/api/recall/settings", post(set_recall_settings_api))
         .route("/api/playlists", get(list_playlists).post(create_playlist))
         .route(
             "/api/playlists/:id",
@@ -112,6 +120,9 @@ pub fn build_router(ctx: Arc<AppContext>, ui_dist_dir: Option<PathBuf>) -> Route
             get(list_play_history).delete(clear_play_history),
         )
         .route("/api/settings", get(get_settings).post(save_settings))
+        .route("/api/library/export", get(export_library_backup))
+        .route("/api/library/import", post(import_library_backup))
+        .route("/api/session", get(get_saved_session).post(save_saved_session))
         .route("/api/pair-info", get(get_pair_info))
         .route("/api/sync/state", get(get_sync_state))
         .route("/ws/sync", get(ws_handler))
@@ -210,21 +221,27 @@ struct RecommendationParams {
     category: Option<String>,
     duration_ms: Option<u64>,
     exclude_ids: Option<String>,
+    mode: Option<String>,
+    session_kind: Option<String>,
+    seed_artist: Option<String>,
+    detailed: Option<u8>,
 }
 
 async fn get_recommendations(
     State(ctx): State<Arc<AppContext>>,
     Query(params): Query<RecommendationParams>,
-) -> impl IntoResponse {
-    let yt_key = ctx
-        .store
-        .get_settings()
-        .ok()
-        .map(|s| s.youtube_api_key)
-        .filter(|k| !k.trim().is_empty());
+) -> Response {
+    let settings = ctx.store.get_settings().unwrap_or_default();
+    let yt_key = (!settings.youtube_api_key.trim().is_empty()).then_some(settings.youtube_api_key);
+    let mode = params
+        .mode
+        .as_deref()
+        .map(enwave_core::RecommendationMode::from_wire)
+        .unwrap_or(settings.recommendation_mode);
 
     let mut excluded_ids = std::collections::HashSet::new();
     let mut excluded_titles = std::collections::HashSet::new();
+    let mut excluded_works = std::collections::HashSet::new();
 
     if let Some(ref tid) = params.track_id {
         excluded_ids.insert(tid.clone());
@@ -248,29 +265,97 @@ async fn get_recommendations(
             if !norm.is_empty() {
                 excluded_titles.insert(norm);
             }
+            let wk = enwave_core::online_search::compute_work_key(
+                &entry.track.title,
+                &entry.track.artist,
+            );
+            if !wk.is_empty() {
+                excluded_works.insert(wk);
+            }
         }
     }
+
+    let mut local_library = ctx.store.list_favorites().unwrap_or_default();
+    if let Ok(off) = ctx.store.list_offline_tracks() {
+        local_library.extend(off.into_iter().map(|r| r.track));
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let taste_profile = ctx.store.load_taste_profile(now_ms).unwrap_or_default();
+    let hour = chrono::Local::now().format("%H").to_string().parse::<u32>().unwrap_or(12);
 
     let seed = RecommendationSeed {
         track_id: params.track_id.unwrap_or_default(),
         title: params.title,
-        artist: params.artist.unwrap_or_default(),
+        artist: params
+            .seed_artist
+            .filter(|a| !a.trim().is_empty())
+            .or(params.artist)
+            .unwrap_or_default(),
         category: params.category,
         duration_ms: params.duration_ms,
     };
+    let effective_mode = match params.session_kind.as_deref() {
+        Some("artist_radio") | Some("track_radio") if params.mode.is_none() => {
+            enwave_core::RecommendationMode::Balanced
+        }
+        _ => mode,
+    };
 
-    let recs = ctx
+    let mut detailed = ctx
         .catalog
-        .recommend_next_tracks(
+        .recommend_next_tracks_with_profile(
             &seed,
             &excluded_ids,
             &excluded_titles,
+            &excluded_works,
+            local_library.clone(),
+            &taste_profile,
+            effective_mode,
             &ctx.search,
             yt_key.as_deref(),
             6,
+            hour,
         )
         .await;
-    Json(recs)
+
+    // A4 Offline fallback: when online catalog returns nothing, draw from playable local offline tracks
+    if detailed.is_empty() {
+        if let Ok(offline_rows) = ctx.store.list_offline_tracks() {
+            for rec in offline_rows {
+                let tr = rec.track;
+                if tr.is_live || excluded_ids.contains(&tr.id) {
+                    continue;
+                }
+                if taste_profile.explicitly_blocked_track_ids.contains(&tr.id) {
+                    continue;
+                }
+                let wk = enwave_core::online_search::compute_work_key(&tr.title, &tr.artist);
+                if !wk.is_empty()
+                    && (excluded_works.contains(&wk)
+                        || taste_profile.explicitly_blocked_work_keys.contains(&wk))
+                {
+                    continue;
+                }
+                detailed.push(enwave_core::recommendations::RankedRecommendation {
+                    track: tr,
+                    score: 1.0,
+                    reason: "Dari koleksi offline".to_string(),
+                    is_new_artist: false,
+                    source_pool: enwave_core::recommendations::CandidateOrigin::LocalLibrary,
+                });
+                if detailed.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if params.detailed == Some(1) {
+        Json(detailed).into_response()
+    } else {
+        let tracks: Vec<TrackItem> = detailed.into_iter().map(|r| r.track).collect();
+        Json(tracks).into_response()
+    }
 }
 
 #[derive(Deserialize)]
@@ -506,6 +591,69 @@ async fn stream_offline_file(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+async fn inspect_offline_audio(
+    State(ctx): State<Arc<AppContext>>,
+    Query(q): Query<IdQuery>,
+) -> Response {
+    let Ok(Some(rec)) = ctx.store.get_offline_track(&q.id) else {
+        return err_resp(StatusCode::NOT_FOUND, "File offline tidak ditemukan");
+    };
+    let path = rec.local_file_path.clone();
+    let inspected = tokio::task::spawn_blocking(move || enwave_core::inspect_audio_format(&path))
+        .await
+        .ok()
+        .flatten();
+    match inspected {
+        Some(info) => Json(info).into_response(),
+        None => err_resp(StatusCode::UNPROCESSABLE_ENTITY, "Metadata audio tidak tersedia"),
+    }
+}
+
+#[derive(Deserialize)]
+struct RecallQuery {
+    range: Option<String>,
+    tz_offset_min: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecallSettingsBody {
+    recording_enabled: bool,
+}
+
+async fn get_recall_api(
+    State(ctx): State<Arc<AppContext>>,
+    Query(q): Query<RecallQuery>,
+) -> Response {
+    let window = enwave_core::RecallWindow::from_wire(q.range.as_deref().unwrap_or("30d"));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let tz_secs = q
+        .tz_offset_min
+        .map(|m| m.clamp(-720, 840) * 60)
+        .unwrap_or_else(|| chrono::Local::now().offset().local_minus_utc());
+    match ctx.store.get_recall_summary(window, now_ms, tz_secs) {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("Recall error: {e}")),
+    }
+}
+
+async fn set_recall_settings_api(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<RecallSettingsBody>,
+) -> Response {
+    match ctx.store.set_recall_recording_enabled(body.recording_enabled) {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "recordingEnabled": body.recording_enabled })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("Recall settings error: {e}")),
+    }
+}
+
+async fn clear_recall_api(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.store.clear_recall_data() {
+        Ok(deleted) => Json(serde_json::json!({ "ok": true, "deletedSessions": deleted })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("Recall clear error: {e}")),
+    }
+}
+
 async fn get_offline_artwork(
     State(ctx): State<Arc<AppContext>>,
     Query(q): Query<IdQuery>,
@@ -563,6 +711,17 @@ struct ProxyParams {
     url: String,
 }
 
+// A 206 length is the size of a single range, never the size of the recording.
+fn stream_total_bytes(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
+    let bytes = match status {
+        StatusCode::PARTIAL_CONTENT => headers.get(header::CONTENT_RANGE)?.to_str().ok()?
+            .split_once('/')?.1.parse::<u64>().ok()?,
+        StatusCode::OK => headers.get(header::CONTENT_LENGTH)?.to_str().ok()?.parse::<u64>().ok()?,
+        _ => return None,
+    };
+    (bytes > 0).then_some(bytes)
+}
+
 async fn proxy_online_stream(
     State(ctx): State<Arc<AppContext>>,
     Query(params): Query<ProxyParams>,
@@ -596,6 +755,24 @@ async fn proxy_online_stream(
         }
     }
 
+    if status.is_success() {
+        let headers = upstream.headers();
+        let mime = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            .unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let codec = match mime.as_str() {
+            "audio/flac" | "audio/x-flac" => Some("FLAC"),
+            "audio/mpeg" | "audio/mp3" => Some("MP3"),
+            "audio/aac" | "audio/aacp" => Some("AAC"),
+            "audio/opus" => Some("OPUS"),
+            _ => None,
+        };
+        let bitrate = headers.get("icy-br").and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok()).filter(|n| *n > 0);
+        let total = if mime.starts_with("audio/") && !mime.contains("mpegurl") {
+            stream_total_bytes(status, headers)
+        } else { None };
+        ctx.room.report_stream_info(&params.url, codec.map(str::to_owned), bitrate, total).await;
+    }
     let stream = upstream.bytes_stream();
     builder
         .body(Body::from_stream(stream))
@@ -614,7 +791,126 @@ async fn toggle_favorite(
     Json(track): Json<TrackItem>,
 ) -> Response {
     match ctx.store.toggle_favorite(&track) {
-        Ok(is_fav) => Json(serde_json::json!({ "isFavorite": is_fav })).into_response(),
+        Ok(is_fav) => {
+            let vibe = enwave_core::recommendations::classify_track_vibe(
+                &track.title,
+                &track.artist,
+                track.category.as_deref(),
+                track.duration_ms,
+            );
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let _ = ctx
+                .store
+                .sync_favorite_taste_signal(&track, is_fav, &format!("{vibe:?}"), now_ms);
+            Json(serde_json::json!({ "isFavorite": is_fav })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ListeningPayload {
+    #[serde(flatten)]
+    event: enwave_core::ListeningSessionEvent,
+    title: Option<String>,
+    category: Option<String>,
+}
+
+async fn record_listening_session_api(
+    State(ctx): State<Arc<AppContext>>,
+    Json(payload): Json<ListeningPayload>,
+) -> Response {
+    let mut ev = payload.event;
+    if let Some(title) = payload.title.as_deref() {
+        if ev.work_key.is_none() {
+            ev.work_key = Some(enwave_core::online_search::compute_work_key(title, &ev.artist));
+        }
+        if ev.vibe == "UNKNOWN" {
+            let vibe = enwave_core::recommendations::classify_track_vibe(
+                title, &ev.artist, payload.category.as_deref(), Some(ev.duration_ms)
+            );
+            // Pop is a recommendation fallback, not evidence of a known genre.
+            use enwave_core::recommendations::{detect_genre, vibe_code, TrackVibe};
+            if !matches!(vibe, TrackVibe::PopId | TrackVibe::PopGlobal)
+                || detect_genre(title, &ev.artist) != enwave_core::TrackGenre::Unknown
+            {
+                ev.vibe = vibe_code(vibe).to_owned();
+            }
+        }
+    }
+    match ctx.store.record_listening_session(&ev) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn block_track_api(
+    State(ctx): State<Arc<AppContext>>,
+    Json(track): Json<TrackItem>,
+) -> Response {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    match ctx.store.block_track(&track, now_ms) {
+        Ok(()) => Json(serde_json::json!({ "blocked": true })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn unblock_track_api(
+    State(ctx): State<Arc<AppContext>>,
+    Query(q): Query<IdQuery>,
+) -> Response {
+    match ctx.store.unblock_track(&q.id) {
+        Ok(removed) => Json(serde_json::json!({ "unblocked": removed })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SourceFailureBody {
+    track_id: String,
+    source: Option<String>,
+}
+
+async fn record_source_failure_api(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<SourceFailureBody>,
+) -> Response {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    match ctx.store.record_source_failure(
+        &body.track_id,
+        body.source.as_deref().unwrap_or("stream"),
+        now_ms,
+    ) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SoftFeedbackBody {
+    track_id: String,
+    title: String,
+    artist: String,
+    kind: String,
+    vibe: Option<String>,
+}
+
+async fn record_soft_feedback_api(
+    State(ctx): State<Arc<AppContext>>,
+    Json(body): Json<SoftFeedbackBody>,
+) -> Response {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let kind = enwave_core::FeedbackKind::from_wire(&body.kind);
+    let tr = TrackItem {
+        id: body.track_id,
+        title: body.title,
+        artist: body.artist,
+        ..Default::default()
+    };
+    let vibe = body.vibe.unwrap_or_default();
+    match ctx.store.record_soft_feedback(&tr, kind, &vibe, now_ms) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -736,6 +1032,23 @@ async fn save_settings(
     }
 }
 
+async fn export_library_backup(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.store.export_library_backup() {
+        Ok(backup) => Json(backup).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn import_library_backup(State(ctx): State<Arc<AppContext>>, body: String) -> Response {
+    match ctx.store.import_library_json(&body) {
+        Ok(summary) => Json(summary).into_response(),
+        Err(enwave_core::storage::StoreError::Backup(msg)) => {
+            err_resp(StatusCode::BAD_REQUEST, msg)
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PairInfo {
@@ -773,6 +1086,24 @@ async fn get_sync_state(State(ctx): State<Arc<AppContext>>) -> Response {
     Json(ctx.room.get_state().await).into_response()
 }
 
+async fn get_saved_session(State(ctx): State<Arc<AppContext>>) -> Response {
+    match ctx.store.load_playback_session() {
+        Ok(Some(s)) => Json(s.prepare_restore_paused()).into_response(),
+        Ok(None) => Json(Option::<SavedPlaybackSession>::None).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn save_saved_session(
+    State(ctx): State<Arc<AppContext>>,
+    Json(session): Json<SavedPlaybackSession>,
+) -> Response {
+    match ctx.store.save_playback_session(&session) {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(ctx): State<Arc<AppContext>>,
@@ -807,12 +1138,43 @@ async fn handle_ws(socket: WebSocket, ctx: Arc<AppContext>) {
                 if let ClientWsCommand::RegisterDevice { ref device_id, .. } = cmd {
                     registered_device_id = Some(device_id.clone());
                 }
+                // A handoff is confirmed only by the destination on its own socket.
+                if let ClientWsCommand::CommitHandoff { target_device_id, .. } = &cmd {
+                    if registered_device_id.as_ref() != Some(target_device_id) { continue; }
+                }
+                if let ClientWsCommand::AbortHandoff { handoff_id, .. } = &cmd {
+                    let pending = ctx.room.get_state().await.pending_handoff;
+                    if !pending.is_some_and(|p| p.handoff_id == *handoff_id &&
+                        Some(p.target_device_id) == registered_device_id) { continue; }
+                }
+                let prepare_id = if let ClientWsCommand::PrepareHandoff { handoff_id, .. } = &cmd {
+                    Some(handoff_id.clone())
+                } else { None };
                 let is_track_start = matches!(
                     cmd,
                     ClientWsCommand::PlayTrack { .. }
                         | ClientWsCommand::PlayPlaylist { .. }
+                        | ClientWsCommand::CrossfadeNext { .. }
                         | ClientWsCommand::NextTrack
                         | ClientWsCommand::PrevTrack { .. }
+                );
+                let should_persist = matches!(
+                    cmd,
+                    ClientWsCommand::TogglePlay { is_playing: false, .. }
+                        | ClientWsCommand::Seek { .. }
+                        | ClientWsCommand::AddToQueue { .. }
+                        | ClientWsCommand::PlayNext { .. }
+                        | ClientWsCommand::RemoveFromQueue { .. }
+                        | ClientWsCommand::RemoveQueueEntry { .. }
+                        | ClientWsCommand::ClearQueue
+                        | ClientWsCommand::PlayTrack { .. }
+                        | ClientWsCommand::PlayPlaylist { .. }
+                        | ClientWsCommand::CrossfadeNext { .. }
+                        | ClientWsCommand::NextTrack
+                        | ClientWsCommand::PrevTrack { .. }
+                        | ClientWsCommand::SetRepeat { .. }
+                        | ClientWsCommand::SetShuffle { .. }
+                        | ClientWsCommand::SetShuffleMode { .. }
                 );
                 let prev_id = ctx
                     .room
@@ -821,6 +1183,19 @@ async fn handle_ws(socket: WebSocket, ctx: Arc<AppContext>) {
                     .current_track
                     .map(|t| t.id);
                 let next_state = ctx.room.apply_command(cmd).await;
+                if let Some(id) = prepare_id {
+                    if next_state.pending_handoff.as_ref().is_some_and(|p| p.handoff_id == id) {
+                        let room = ctx.room.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                            if room.get_state().await.pending_handoff.is_some_and(|p| p.handoff_id == id) {
+                                room.apply_command(ClientWsCommand::AbortHandoff {
+                                    handoff_id: id, reason: "Perangkat tujuan tidak merespons".into(),
+                                }).await;
+                            }
+                        });
+                    }
+                }
                 if is_track_start {
                     if let Some(ref tr) = next_state.current_track {
                         if prev_id.as_deref() != Some(tr.id.as_str())
@@ -828,6 +1203,16 @@ async fn handle_ws(socket: WebSocket, ctx: Arc<AppContext>) {
                         {
                             let _ = ctx.store.record_play_history(tr);
                         }
+                    }
+                }
+                if should_persist {
+                    let rec_mode = ctx
+                        .store
+                        .get_settings()
+                        .map(|s| s.recommendation_mode)
+                        .unwrap_or_default();
+                    if let Some(snap) = ctx.room.snapshot_saved_session(rec_mode, false).await {
+                        let _ = ctx.store.save_playback_session(&snap);
                     }
                 }
             }
@@ -899,6 +1284,7 @@ mod tests {
                     file_ext: Some("flac".into()),
                     category: None,
                     release_year: None,
+                    ..Default::default()
                 },
                 local_file_path: audio_file.to_string_lossy().to_string(),
                 local_artwork_path: None,
@@ -929,5 +1315,113 @@ mod tests {
         );
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"ABCDE");
+    }
+
+    #[tokio::test]
+    async fn b6_library_export_and_import_http_endpoints_validate_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig {
+            port: 0,
+            db_path: dir.path().join("b6_http.db"),
+            downloads_dir: dir.path().join("downloads"),
+            ui_dist_dir: None,
+        };
+        let ctx = Arc::new(AppContext::new(&cfg).unwrap());
+        let tr = TrackItem {
+            id: "audius:http1".into(),
+            source: TrackSource::Audius,
+            title: "Evaluasi".into(),
+            artist: "Hindia".into(),
+            stream_url: "https://cdn.example.com/http1.mp3".into(),
+            ..Default::default()
+        };
+        ctx.store.toggle_favorite(&tr).unwrap();
+        let app = build_router(ctx, None);
+
+        // Export returns 200 JSON with schemaVersion = 1
+        let export_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/library/export")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_resp.status(), StatusCode::OK);
+        let exported_bytes = export_resp.into_body().collect().await.unwrap().to_bytes();
+        let exported_str = String::from_utf8(exported_bytes.to_vec()).unwrap();
+        assert!(exported_str.contains("\"schemaVersion\":1"));
+
+        // Invalid schema version returns 400 BAD_REQUEST
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/library/import")
+                    .body(Body::from(r#"{"schemaVersion":42,"playlists":[],"favorites":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Re-importing the same export is 200 OK and idempotent (0 favoritesAdded)
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/library/import")
+                    .body(Body::from(exported_str))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let sum_bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        let sum: enwave_core::LibraryImportSummary = serde_json::from_slice(&sum_bytes).unwrap();
+        assert_eq!(sum.favorites_added, 0);
+    }
+
+    #[test]
+    fn stream_size_never_uses_a_partial_length_as_a_bitrate() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, "512".parse().unwrap());
+        assert_eq!(stream_total_bytes(StatusCode::OK, &headers), Some(512));
+        assert_eq!(stream_total_bytes(StatusCode::PARTIAL_CONTENT, &headers), None);
+        headers.insert(header::CONTENT_RANGE, "bytes 0-511/3200000".parse().unwrap());
+        assert_eq!(stream_total_bytes(StatusCode::PARTIAL_CONTENT, &headers), Some(3200000));
+    }
+
+    #[tokio::test]
+    async fn desktop_listening_events_reach_recall_and_respect_recording_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(AppContext::new(&ServerConfig {
+            port: 0,
+            db_path: dir.path().join("recall.db"),
+            downloads_dir: dir.path().join("music"),
+            ui_dist_dir: None,
+        }).unwrap());
+        let app = build_router(ctx.clone(), None);
+        let now = crate::ws_sync::now_epoch_ms() as i64;
+        for (enabled, id) in [(true, "first"), (false, "ignored")] {
+            ctx.store.set_recall_recording_enabled(enabled).unwrap();
+            let event = serde_json::json!({
+                "trackId": id, "title": "Test recording", "artist": "Test Artist",
+                "category": null, "workKey": null, "origin": "manual", "vibe": "UNKNOWN",
+                "activePlayedMs": 23000, "durationMs": 149000,
+                "endReason": "stopped", "endedAtEpochMs": now
+            });
+            let response = app.clone().oneshot(Request::post("/api/signals/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(event.to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let report = ctx.store.get_recall_summary(enwave_core::RecallWindow::Days7, now + 1000, 0).unwrap();
+        assert_eq!(report.total_valid_plays, 1);
+        assert_eq!(report.total_active_ms, 23000);
+        assert!(report.known_genres.is_empty());
     }
 }

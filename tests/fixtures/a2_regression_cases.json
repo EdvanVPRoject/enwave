@@ -1,0 +1,140 @@
+{
+  "version": 1,
+  "description": "Shared Stage A2 regression cases for Kotlin (Android), Rust (enwave-core), and TypeScript (Desktop UI).",
+  "titleArtistDisambiguation": [
+    {
+      "name": "title_dash_artist_evaluasi_hindia",
+      "rawTitle": "Evaluasi - Hindia",
+      "rawUploader": "Hindia",
+      "referenceArtist": "Hindia",
+      "expectedTitle": "Evaluasi",
+      "expectedArtist": "Hindia"
+    },
+    {
+      "name": "artist_dash_title_hindia_evaluasi",
+      "rawTitle": "Hindia - Evaluasi",
+      "rawUploader": "Hindia",
+      "referenceArtist": "Hindia",
+      "expectedTitle": "Evaluasi",
+      "expectedArtist": "Hindia"
+    },
+    {
+      "name": "audius_reupload_title_dash_known_artist",
+      "rawTitle": "Evaluasi - Hindia (320 kbps)",
+      "rawUploader": "Khaeripo",
+      "referenceArtist": null,
+      "expectedTitle": "Evaluasi",
+      "expectedArtist": "Hindia"
+    }
+  ],
+  "classification": [
+    {
+      "name": "photograph_ed_sheeran_not_hiphop",
+      "title": "Photograph",
+      "artist": "Ed Sheeran",
+      "category": "Original",
+      "durationMs": 258000,
+      "forbiddenVibes": ["RNB_HIPHOP", "LONG_MIX", "DJ_REMIX"],
+      "forbiddenRegions": ["INDONESIA"],
+      "expectedRecordingKind": "ORIGINAL"
+    },
+    {
+      "name": "stick_season_noah_kahan_not_indonesia",
+      "title": "Stick Season",
+      "artist": "Noah Kahan",
+      "category": "Original",
+      "durationMs": 182000,
+      "forbiddenVibes": ["POP_ID", "INDIE_ID", "LONG_MIX", "DJ_REMIX"],
+      "forbiddenRegions": ["INDONESIA"],
+      "expectedRecordingKind": "ORIGINAL"
+    },
+    {
+      "name": "set_fire_to_the_rain_adele_not_compilation",
+      "title": "Set Fire to the Rain",
+      "artist": "Adele",
+      "category": null,
+      "durationMs": 210000,
+      "forbiddenVibes": ["LONG_MIX", "DJ_REMIX", "POP_ID", "INDIE_ID"],
+      "forbiddenRegions": ["INDONESIA"],
+      "expectedRecordingKind": "ORIGINAL"
+    },
+    {
+      "name": "dj_hujan_remix_not_long_mix",
+      "title": "DJ Hujan Remix",
+      "artist": "DJ Hujan",
+      "category": "Remix / DJ",
+      "durationMs": 210000,
+      "expectedVibe": "DJ_REMIX",
+      "forbiddenVibes": ["LONG_MIX"],
+      "expectedRecordingKind": "REMIX"
+    }
+  ],
+  "filterBeforeDedup": {
+    "seed": {
+      "id": "seed:evaluasi",
+      "title": "Evaluasi",
+      "artist": "Hindia",
+      "category": "Original",
+      "durationMs": 194000
+    },
+    "excludedIds": ["pulang:artist_a"],
+    "candidates": [
+      {
+        "id": "pulang:artist_a",
+        "title": "Pulang",
+        "artist": "Float",
+        "category": "Original",
+        "durationMs": 225000
+      },
+      {
+        "id": "pulang:artist_b",
+        "title": "Pulang",
+        "artist": "Kunto Aji",
+        "category": "Original",
+        "durationMs": 240000
+      }
+    ],
+    "expectedSurvivingId": "pulang:artist_b"
+  },
+  "sameWorkDedup": {
+    "seed": {
+      "id": "seed:evaluasi",
+      "title": "Evaluasi",
+      "artist": "Hindia",
+      "category": "Original",
+      "durationMs": 194000
+    },
+    "candidates": [
+      {
+        "id": "ttb:1",
+        "title": "To The Bone (320 kbps)",
+        "artist": "Pamungkas",
+        "category": "Original",
+        "durationMs": 344000
+      },
+      {
+        "id": "ttb:2",
+        "title": "To The Bone! [128kbps]",
+        "artist": "Pamungkas",
+        "category": "Original",
+        "durationMs": 345000
+      },
+      {
+        "id": "ttb:3",
+        "title": "To The Bone - Acoustic (Official Audio)",
+        "artist": "Pamungkas",
+        "category": "Cover / Versi",
+        "durationMs": 330000
+      },
+      {
+        "id": "other:1",
+        "title": "Rehat",
+        "artist": "Kunto Aji",
+        "category": "Original",
+        "durationMs": 280000
+      }
+    ],
+    "workTitle": "to the bone",
+    "maxAllowedForWork": 1
+  }
+}

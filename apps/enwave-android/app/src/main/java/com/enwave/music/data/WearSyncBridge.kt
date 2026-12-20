@@ -38,9 +38,13 @@ class WearSyncBridge(
 
     @Volatile
     private var lastPushedSignature: String = ""
+    private var lastPushedQuality: String? = null
 
     @Volatile
     private var lastKnownState: PlaybackState = PlaybackState()
+
+    private val stateSeqCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val commandDeduplicator = WearCommandDeduplicator()
 
     fun onPlaybackStateChanged(state: PlaybackState, force: Boolean = false) {
         lastKnownState = state
@@ -48,10 +52,11 @@ class WearSyncBridge(
         val sig = "${cur?.id}|${state.isPlaying}|${state.isBuffering}|${state.currentIndex}|${state.queue.size}"
         val now = System.currentTimeMillis()
         val trackChanged = sig != lastPushedSignature
-        val shouldPush = force || trackChanged || (state.isPlaying && now - lastPushElapsedMs >= 3000L)
+        val shouldPush = force || trackChanged || state.playbackQuality != lastPushedQuality || (state.isPlaying && now - lastPushElapsedMs >= 3000L)
         if (!shouldPush) return
 
         lastPushedSignature = sig
+        lastPushedQuality = state.playbackQuality
         lastPushElapsedMs = now
         pushSnapshotAsync(state, includeLibrary = force || trackChanged)
     }
@@ -103,6 +108,7 @@ class WearSyncBridge(
             put("trackId", cur?.id ?: "")
             put("title", cur?.title ?: "Belum ada lagu")
             put("artist", cur?.artist ?: "Buka ENWave di HP atau pilih dari Pustaka")
+            put("quality", state.playbackQuality.orEmpty())
             put("isPlaying", state.isPlaying)
             put("isBuffering", state.isBuffering)
             put("isFavorite", isFav)
@@ -110,6 +116,8 @@ class WearSyncBridge(
             put("durationMs", state.durationMs)
             put("currentIndex", state.currentIndex)
             put("volumePercent", volPct)
+            put("libraryIncluded", includeLibrary)
+            put("stateSeq", stateSeqCounter.incrementAndGet())
             put("updatedAt", System.currentTimeMillis())
 
             val qArr = JSONArray()
@@ -154,6 +162,11 @@ class WearSyncBridge(
             try {
                 val obj = JSONObject(rawPayload)
                 val cmd = obj.optString("cmd", "")
+                val cmdId = obj.optString("cmdId", "").takeIf { it.isNotBlank() }
+                if (!commandDeduplicator.shouldProcess(cmd, cmdId, System.currentTimeMillis())) {
+                    Log.d(TAG, "Deduplicated repeated watch command: $cmd ($cmdId)")
+                    return@launch
+                }
                 val app = EnwaveApplication.instance
                 val controller = app.playbackController
                 Log.i(TAG, "Received watch command over Bluetooth: $cmd")
@@ -163,9 +176,11 @@ class WearSyncBridge(
                         if (lastKnownState.currentTrack != null) {
                             controller.togglePlayPause()
                         } else {
-                            // Auto-resume last played or first favorite if idle
+                            // Auto-resume last played, favorite, offline track, or cached viral catalog if idle
                             val firstTrack = db.listHistory(1).firstOrNull()?.track
                                 ?: db.listFavorites().firstOrNull()
+                                ?: db.listOfflineTracks().firstOrNull()?.track
+                                ?: db.loadCachedCatalog("viral-id")?.tracks?.firstOrNull()
                             if (firstTrack != null) {
                                 controller.playTrack(firstTrack)
                             }
@@ -181,12 +196,10 @@ class WearSyncBridge(
                         val cur = lastKnownState.currentTrack
                         if (cur != null) {
                             val added = db.toggleFavorite(cur)
-                            if (added) {
-                                val vibe = RecommendationEngine.classifyTrackVibe(
-                                    cur.title, cur.artist, cur.category, cur.durationMs
-                                )
-                                db.recordListeningSignal(cur, vibe, 0L, cur.durationMs ?: 0L, false, isLiked = true)
-                            }
+                            val vibe = RecommendationEngine.classifyTrackVibe(
+                                cur.title, cur.artist, cur.category, cur.durationMs
+                            )
+                            db.syncFavoriteTasteSignal(cur, isFavorite = added, vibe = vibe)
                             pushFullSyncNow()
                         }
                     }

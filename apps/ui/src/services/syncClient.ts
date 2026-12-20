@@ -9,10 +9,18 @@ import type {
   PlayHistoryEntry,
   PlaylistDetail,
   PlaylistSummary,
+  RecommendationMode,
   RepeatMode,
   SyncState,
   TrackItem,
 } from '../types.ts';
+
+export interface RankedRecommendationItem {
+  track: TrackItem;
+  score: number;
+  reason: string;
+  isNewArtist: boolean;
+}
 
 const STORAGE_DEVICE_ID = 'enwave_device_id';
 const STORAGE_SYNC_URL = 'enwave_sync_server_url';
@@ -54,7 +62,15 @@ export function setConfiguredSyncUrl(url: string): void {
   }
 }
 
+export interface StreamInfo {
+  trackId: string;
+  codec?: string | null;
+  bitrateKbps?: number | null;
+  totalBytes?: number | null;
+}
+
 export type SyncListener = {
+  onStreamInfo?: (info: StreamInfo) => void;
   onState: (state: SyncState) => void;
   onDownloadProgress: (ev: DownloadProgressEvent) => void;
   onConnectionChange: (connected: boolean) => void;
@@ -67,6 +83,8 @@ export class SyncClient {
   private serverOrigin: string;
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
+  private lastAppliedStateSeq = 0;
+  private lastAppliedUpdatedAtMs = 0;
   private listener: SyncListener;
 
   constructor(listener: SyncListener) {
@@ -116,6 +134,9 @@ export class SyncClient {
       this.ws = sock;
 
       sock.onopen = () => {
+        if (this.ws !== sock) return;
+        this.lastAppliedStateSeq = 0;
+        this.lastAppliedUpdatedAtMs = 0;
         this.listener.onConnectionChange(true);
         this.send({
           type: 'REGISTER_DEVICE',
@@ -128,10 +149,24 @@ export class SyncClient {
       };
 
       sock.onmessage = (event) => {
+        if (this.ws !== sock) return;
         try {
           const msg = JSON.parse(String(event.data));
           if (msg.type === 'STATE_SYNC') {
-            this.listener.onState(msg.payload as SyncState);
+            const incoming = msg.payload as SyncState;
+            const inSeq = incoming.stateSeq ?? 0;
+            const inTs = incoming.updatedAtEpochMs ?? 0;
+            if (inSeq > 0 && this.lastAppliedStateSeq > 0 && inSeq < this.lastAppliedStateSeq) {
+              return;
+            }
+            if (inSeq === 0 && inTs > 0 && this.lastAppliedUpdatedAtMs > 0 && inTs < this.lastAppliedUpdatedAtMs) {
+              return;
+            }
+            if (inSeq > 0) this.lastAppliedStateSeq = inSeq;
+            if (inTs > 0) this.lastAppliedUpdatedAtMs = inTs;
+            this.listener.onState(incoming);
+          } else if (msg.type === 'STREAM_INFO') {
+            this.listener.onStreamInfo?.(msg.payload as StreamInfo);
           } else if (msg.type === 'DOWNLOAD_PROGRESS') {
             this.listener.onDownloadProgress(msg.payload as DownloadProgressEvent);
           }
@@ -141,6 +176,7 @@ export class SyncClient {
       };
 
       sock.onclose = () => {
+        if (this.ws !== sock) return;
         this.listener.onConnectionChange(false);
         this.scheduleReconnect();
       };
@@ -187,6 +223,10 @@ export class SyncClient {
     this.send({ type: 'SET_SHUFFLE', payload: { enabled } });
   }
 
+  public setShuffleMode(mode: 'off' | 'standard' | 'smart' | 'flow'): void {
+    this.send({ type: 'SET_SHUFFLE_MODE', payload: { mode } });
+  }
+
   public setRepeat(mode: RepeatMode): void {
     this.send({ type: 'SET_REPEAT', payload: { mode } });
   }
@@ -195,9 +235,13 @@ export class SyncClient {
     this.send({ type: 'CLEAR_QUEUE' });
   }
 
-  public async searchOnline(query: string, source = 'all'): Promise<TrackItem[]> {
+  public async searchOnline(
+    query: string,
+    source = 'all',
+    signal?: AbortSignal,
+  ): Promise<TrackItem[]> {
     const url = `${this.serverOrigin}/api/search?q=${encodeURIComponent(query)}&source=${encodeURIComponent(source)}`;
-    const res = await fetch(url);
+    const res = await fetch(url, { signal });
     if (!res.ok) throw new Error('Gagal melakukan pencarian');
     return (await res.json()) as TrackItem[];
   }
@@ -209,18 +253,85 @@ export class SyncClient {
     return (await res.json()) as CatalogDetail;
   }
 
-  public async getRecommendations(track: TrackItem, excludeIds: string[] = []): Promise<TrackItem[]> {
+  public async getRecommendations(
+    track: TrackItem,
+    excludeIds: string[] = [],
+    mode: RecommendationMode = 'balanced',
+  ): Promise<TrackItem[]> {
+    const detailed = await this.getRecommendationsDetailed(track, excludeIds, mode);
+    return detailed.map((item) => item.track);
+  }
+
+  public async getRecommendationsDetailed(
+    track: TrackItem,
+    excludeIds: string[] = [],
+    mode: RecommendationMode = 'balanced',
+    sessionKind: 'standard' | 'wave' | 'track_radio' | 'artist_radio' = 'standard',
+    seedArtist?: string,
+  ): Promise<RankedRecommendationItem[]> {
     const params = new URLSearchParams({
       track_id: track.id,
       title: track.title,
       artist: track.artist,
+      mode,
+      session_kind: sessionKind,
+      detailed: '1',
     });
+    if (seedArtist) params.set('seed_artist', seedArtist);
     if (track.category) params.set('category', track.category);
     if (track.durationMs && track.durationMs > 0) params.set('duration_ms', String(track.durationMs));
     if (excludeIds.length > 0) params.set('exclude_ids', excludeIds.slice(0, 20).join(','));
     const res = await fetch(`${this.serverOrigin}/api/recommendations?${params.toString()}`);
     if (!res.ok) return [];
-    return (await res.json()) as TrackItem[];
+    const data = (await res.json()) as Array<RankedRecommendationItem | TrackItem>;
+    return data.map((entry) => {
+      if ('track' in entry && entry.track) {
+        return {
+          track: entry.track,
+          score: typeof entry.score === 'number' ? entry.score : 0.7,
+          reason: entry.reason || 'Lagu serupa',
+          isNewArtist: Boolean(entry.isNewArtist),
+        };
+      }
+      return {
+        track: entry as TrackItem,
+        score: 0.7,
+        reason: 'Lagu serupa',
+        isNewArtist: false,
+      };
+    });
+  }
+
+  public async blockTrack(track: TrackItem): Promise<void> {
+    await fetch(`${this.serverOrigin}/api/signals/block`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackId: track.id, title: track.title, artist: track.artist, blocked: true }),
+    });
+  }
+
+  public async unblockTrack(trackId: string): Promise<void> {
+    await fetch(`${this.serverOrigin}/api/signals/block`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackId, blocked: false }),
+    });
+  }
+
+  public async submitSoftFeedback(
+    track: TrackItem,
+    kind: 'less_like_this' | 'less_artist',
+  ): Promise<void> {
+    await fetch(`${this.serverOrigin}/api/signals/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        trackId: track.id,
+        title: track.title,
+        artist: track.artist,
+        kind,
+      }),
+    });
   }
 
   public async resolveAudioAlternative(title: string, artist: string): Promise<TrackItem | null> {
@@ -229,6 +340,55 @@ export class SyncClient {
     if (!res.ok) return null;
     const data = (await res.json()) as { found: boolean; track: TrackItem | null };
     return data.found && data.track ? data.track : null;
+  }
+
+  public async fetchRecallSummary(range: '7d' | '30d' | 'month'): Promise<import('../utils/recallLogic.ts').RecallSummary | null> {
+    const tzOffsetMin = -new Date().getTimezoneOffset();
+    const res = await fetch(
+      `${this.serverOrigin}/api/recall?range=${encodeURIComponent(range)}&tz_offset_min=${tzOffsetMin}`,
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as import('../utils/recallLogic.ts').RecallSummary;
+  }
+
+  public async setRecallRecordingEnabled(recordingEnabled: boolean): Promise<boolean> {
+    const res = await fetch(`${this.serverOrigin}/api/recall/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recordingEnabled }),
+    });
+    return res.ok;
+  }
+
+  public async clearRecallData(): Promise<boolean> {
+    const res = await fetch(`${this.serverOrigin}/api/recall`, { method: 'DELETE' });
+    return res.ok;
+  }
+
+  public async exportLibraryBackup(): Promise<import('../utils/libraryBackup.ts').LibraryBackupV1 | null> {
+    const res = await fetch(`${this.serverOrigin}/api/library/export`);
+    if (!res.ok) return null;
+    return (await res.json()) as import('../utils/libraryBackup.ts').LibraryBackupV1;
+  }
+
+  public async importLibraryBackup(
+    rawJson: string,
+  ): Promise<
+    | { ok: true; summary: import('../utils/libraryBackup.ts').LibraryImportSummary }
+    | { ok: false; error: string }
+  > {
+    const res = await fetch(`${this.serverOrigin}/api/library/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: rawJson,
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+      return { ok: false, error: errBody?.error ?? `Gagal impor (HTTP ${res.status})` };
+    }
+    const summary =
+      (await res.json()) as import('../utils/libraryBackup.ts').LibraryImportSummary;
+    return { ok: true, summary };
   }
 
   public async fetchLyrics(track: TrackItem): Promise<LyricsResult | null> {
@@ -353,6 +513,38 @@ export class SyncClient {
       body: JSON.stringify(settings),
     });
     return (await res.json()) as AppSettings;
+  }
+
+  public async recordListeningSession(event: import('../utils/listening.ts').ListeningEvent): Promise<void> {
+    const response = await fetch(`${this.serverOrigin}/api/signals/session`, {
+      method: 'POST', keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(event),
+    });
+    if (!response.ok) throw new Error('Sesi dengar gagal disimpan');
+  }
+
+  public async savePlaybackSession(session: unknown): Promise<void> {
+    try {
+      await fetch(`${this.serverOrigin}/api/session`, {
+        keepalive: true,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(session),
+      });
+    } catch {
+      // keep localStorage snapshot intact when offline
+    }
+  }
+
+  public async loadPlaybackSession(): Promise<unknown | null> {
+    try {
+      const res = await fetch(`${this.serverOrigin}/api/session`);
+      if (!res.ok) return null;
+      return (await res.json()) as unknown | null;
+    } catch {
+      return null;
+    }
   }
 
   public async getPairInfo(): Promise<PairInfo | null> {

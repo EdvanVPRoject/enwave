@@ -55,17 +55,17 @@ import androidx.wear.compose.material.Button
 import androidx.wear.compose.material.ButtonDefaults
 import androidx.wear.compose.material.Chip
 import androidx.wear.compose.material.ChipDefaults
-import androidx.wear.compose.material.CompactButton
 import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Text
 
-private val WearBg = Color(0xFF05070B)
-private val WearSurface = Color(0xFF131924)
-private val WearEmerald = Color(0xFF1DB954)
+private val WearBg = Color(0xFF000000)
+private val WearSurface = Color(0xFF16161A)
+private val WearAccent = Color(0xFFFFFFFF)
+private val WearEmerald = Color(0xFFE4E4E7)
 private val WearRose = Color(0xFFF43F5E)
-private val WearTextPrimary = Color(0xFFF8FAFC)
-private val WearTextSecondary = Color(0xFF94A3B8)
+private val WearTextPrimary = Color(0xFFFAFAFA)
+private val WearTextSecondary = Color(0xFFA1A1AA)
 
 private enum class WatchPage {
     PLAYER, QUEUE, LIBRARY
@@ -219,7 +219,7 @@ private fun NowPlayingWatchScreen(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = state.artist,
+                    text = if (state.quality.isBlank()) state.artist else "${state.quality} · ${state.artist}",
                     color = WearTextSecondary,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center,
@@ -245,7 +245,7 @@ private fun NowPlayingWatchScreen(
                     onClick = onPlayPause,
                     modifier = Modifier.size(54.dp),
                     shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(backgroundColor = WearEmerald)
+                    colors = ButtonDefaults.buttonColors(backgroundColor = WearAccent)
                 ) {
                     Icon(
                         imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -264,13 +264,16 @@ private fun NowPlayingWatchScreen(
                 }
             }
 
-            // Bottom quick actions: Like, Vol-, Vol+, Queue, Library
+            // Bottom quick actions: Like, Vol-, Vol+, Queue, Library (centered inside round bezel safe zone)
             Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
             ) {
-                CompactButton(
+                Button(
                     onClick = onToggleFav,
+                    modifier = Modifier.size(32.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(backgroundColor = WearSurface)
                 ) {
                     Icon(
@@ -280,26 +283,34 @@ private fun NowPlayingWatchScreen(
                         modifier = Modifier.size(16.dp)
                     )
                 }
-                CompactButton(
+                Button(
                     onClick = onVolDown,
+                    modifier = Modifier.size(32.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(backgroundColor = WearSurface)
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.VolumeDown, contentDescription = "Vol -", tint = WearTextPrimary, modifier = Modifier.size(16.dp))
                 }
-                CompactButton(
+                Button(
                     onClick = onVolUp,
+                    modifier = Modifier.size(32.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(backgroundColor = WearSurface)
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "Vol +", tint = WearTextPrimary, modifier = Modifier.size(16.dp))
                 }
-                CompactButton(
+                Button(
                     onClick = onOpenQueue,
+                    modifier = Modifier.size(32.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(backgroundColor = WearSurface)
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Antrean", tint = WearEmerald, modifier = Modifier.size(16.dp))
                 }
-                CompactButton(
+                Button(
                     onClick = if (state.connectedPhoneName == null) onRefresh else onOpenLibrary,
+                    modifier = Modifier.size(32.dp),
+                    shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(backgroundColor = WearSurface)
                 ) {
                     Icon(

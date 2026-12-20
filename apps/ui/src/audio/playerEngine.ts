@@ -1,7 +1,15 @@
 import type { TrackItem } from '../types.ts';
-import { EQ_BAND_FREQS, resolvePlaybackUrl } from '../utils/syncLogic.ts';
+import { EQ_BAND_FREQS, getHonestAudioLabel, resolvePlaybackUrl } from '../utils/syncLogic.ts';
+import {
+  clampCrossfadeSec,
+  computeNormalizationGain,
+  type InspectedAudioFormat,
+  type NormalizationDecision,
+  planCrossfadeTransition,
+} from '../utils/audioProcessing.ts';
 
 export interface PlayerCallbacks {
+  onSeek?: (positionMs: number) => void;
   onTimeUpdate: (positionMs: number, durationMs: number | null) => void;
   onEnded: () => void;
   onError: (msg: string) => void;
@@ -12,21 +20,40 @@ export interface PlayerCallbacks {
   onNativeAutoSwitched?: (direction: 'next' | 'prev') => void;
   onSleepExpired?: () => void;
   onExpandMiniVideo?: () => void;
+  getNextTrackForCrossfade?: () => { track: TrackItem; url: string } | null;
+  isSleepEndOfTrackActive?: () => boolean;
+  onDualSourceCrossfadeCommitted?: (nextTrack: TrackItem) => void;
 }
 
 export class WebAudioPlayerEngine {
-  private audio: HTMLAudioElement;
+  private decks: [HTMLAudioElement, HTMLAudioElement];
+  private activeDeckIdx: 0 | 1 = 0;
+  private get audio(): HTMLAudioElement {
+    return this.decks[this.activeDeckIdx];
+  }
   private ctx: AudioContext | null = null;
-  private sourceNode: MediaElementAudioSourceNode | null = null;
+  private sourceNodes: [MediaElementAudioSourceNode | null, MediaElementAudioSourceNode | null] = [null, null];
+  private deckGains: [GainNode | null, GainNode | null] = [null, null];
   private filters: BiquadFilterNode[] = [];
   private analyser: AnalyserNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private normalizationGainNode: GainNode | null = null;
   private gainNode: GainNode | null = null;
   private spectrumBuf: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(64));
   private activeTrack: TrackItem | null = null;
   private isOutputActive = true;
   private isPlayingState = false;
   private targetVolume = 0.85;
-  private crossfadeEnabled = true;
+  private crossfadeSec = 0;
+  private crossfadeInProgress = false;
+  private crossfadeTimer: number | null = null;
+  private volumeNormalizationEnabled = false;
+  private currentAudioFormat: InspectedAudioFormat | null = null;
+  private currentNormalizationDecision: NormalizationDecision = computeNormalizationGain({
+    enabled: false,
+  });
+  private activeOutputLabel = 'Output Default';
+  private activeOutputId = 'default';
   private nativePosMs = 0;
   private nativePosAnchorPerfMs = 0;
   private callbacks: PlayerCallbacks;
@@ -45,9 +72,13 @@ export class WebAudioPlayerEngine {
 
   constructor(callbacks: PlayerCallbacks) {
     this.callbacks = callbacks;
-    this.audio = new Audio();
-    this.audio.crossOrigin = 'anonymous';
-    this.audio.preload = 'auto';
+    const deckA = new Audio();
+    const deckB = new Audio();
+    deckA.crossOrigin = 'anonymous';
+    deckA.preload = 'auto';
+    deckB.crossOrigin = 'anonymous';
+    deckB.preload = 'auto';
+    this.decks = [deckA, deckB];
 
     const existingPortal = document.getElementById('enwave-yt-portal') as HTMLDivElement | null;
     if (existingPortal) {
@@ -59,47 +90,66 @@ export class WebAudioPlayerEngine {
       document.body.appendChild(this.ytPortal);
     }
 
-    this.audio.addEventListener('timeupdate', () => {
-      if (!this.isOutputActive || this.hasNativeAndroidAudio()) return;
-      const posMs = Math.floor(this.audio.currentTime * 1000);
-      const dur = Number.isFinite(this.audio.duration)
-        ? Math.floor(this.audio.duration * 1000)
-        : this.activeTrack?.durationMs ?? null;
-      this.callbacks.onTimeUpdate(posMs, dur);
-    });
+    this.decks.forEach((deck, deckIdx) => {
+      deck.addEventListener('seeking', () => {
+        if (deckIdx === this.activeDeckIdx) this.callbacks.onSeek?.(deck.currentTime * 1000);
+      });
+      deck.addEventListener('timeupdate', () => {
+        if (deckIdx !== this.activeDeckIdx) return;
+        if (!this.isOutputActive || this.hasNativeAndroidAudio()) return;
+        const posMs = Math.floor(deck.currentTime * 1000);
+        const dur = Number.isFinite(deck.duration)
+          ? Math.floor(deck.duration * 1000)
+          : this.activeTrack?.durationMs ?? null;
+        this.callbacks.onTimeUpdate(posMs, dur);
+        if (dur && dur > 0) {
+          this.maybeStartDualDeckCrossfade(posMs, dur);
+        }
+      });
 
-    this.audio.addEventListener('play', () => {
-      this.isPlayingState = true;
-      this.syncWebMediaSessionState();
-    });
+      deck.addEventListener('play', () => {
+        if (deckIdx !== this.activeDeckIdx) return;
+        this.isPlayingState = true;
+        this.syncWebMediaSessionState();
+      });
 
-    this.audio.addEventListener('pause', () => {
-      this.isPlayingState = false;
-      this.syncWebMediaSessionState();
-    });
+      deck.addEventListener('pause', () => {
+        if (deckIdx !== this.activeDeckIdx) return;
+        this.isPlayingState = false;
+        this.syncWebMediaSessionState();
+      });
 
-    this.audio.addEventListener('ended', () => {
-      if (this.isOutputActive && !this.hasNativeAndroidAudio()) {
-        this.callbacks.onEnded();
-      }
-    });
+      deck.addEventListener('ended', () => {
+        if (deckIdx !== this.activeDeckIdx) return;
+        if (this.crossfadeInProgress) return;
+        if (this.isOutputActive && !this.hasNativeAndroidAudio()) {
+          this.callbacks.onEnded();
+        }
+      });
 
-    this.audio.addEventListener('error', () => {
-      if (
-        this.isOutputActive &&
-        !this.hasNativeAndroidAudio() &&
-        this.activeTrack &&
-        this.activeTrack.source !== 'youtube' &&
-        this.audio.getAttribute('src')
-      ) {
-        this.callbacks.onError('Gagal memutar stream audio. Coba trek lain atau periksa koneksi.');
-      }
+      deck.addEventListener('error', () => {
+        if (deckIdx !== this.activeDeckIdx) {
+          this.cancelActiveCrossfade();
+          return;
+        }
+        if (
+          this.isOutputActive &&
+          !this.hasNativeAndroidAudio() &&
+          this.activeTrack &&
+          this.activeTrack.source !== 'youtube' &&
+          deck.getAttribute('src')
+        ) {
+          this.cancelActiveCrossfade();
+          this.callbacks.onError('Gagal memutar stream audio. Coba trek lain atau periksa koneksi.');
+        }
+      });
     });
 
     this.setupMediaSessionHandlers();
     this.setupNativeAndroidListeners();
     this.setupYoutubeMessageListener();
     this.startPortalAndYoutubeClockLoop();
+    void this.refreshOutputDeviceInfo();
   }
 
   public hasNativeAndroidAudio(): boolean {
@@ -449,11 +499,14 @@ export class WebAudioPlayerEngine {
   }
 
   private stopHtmlAudioCompletely(): void {
-    this.audio.pause();
-    if (this.audio.getAttribute('src')) {
-      this.audio.removeAttribute('src');
-      this.audio.load();
-    }
+    this.cancelActiveCrossfade();
+    this.decks.forEach((d) => {
+      d.pause();
+      if (d.getAttribute('src')) {
+        d.removeAttribute('src');
+        d.load();
+      }
+    });
   }
 
   private ensureAudioGraph(): void {
@@ -470,7 +523,15 @@ export class WebAudioPlayerEngine {
     if (!AudioCtx) return;
 
     this.ctx = new AudioCtx();
-    this.sourceNode = this.ctx.createMediaElementSource(this.audio);
+    const srcA = this.ctx.createMediaElementSource(this.decks[0]);
+    const srcB = this.ctx.createMediaElementSource(this.decks[1]);
+    const gainA = this.ctx.createGain();
+    const gainB = this.ctx.createGain();
+    gainA.gain.value = this.activeDeckIdx === 0 ? 1 : 0;
+    gainB.gain.value = this.activeDeckIdx === 1 ? 1 : 0;
+    this.sourceNodes = [srcA, srcB];
+    this.deckGains = [gainA, gainB];
+
     this.filters = EQ_BAND_FREQS.map((freq) => {
       const f = this.ctx!.createBiquadFilter();
       f.type = 'peaking';
@@ -484,21 +545,199 @@ export class WebAudioPlayerEngine {
     this.analyser.smoothingTimeConstant = 0.78;
     this.spectrumBuf = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
 
+    // Transparent headroom safety limiter (prevents clipping without blind boost)
+    this.compressor = this.ctx.createDynamicsCompressor();
+    this.compressor.threshold.setValueAtTime(-0.5, this.ctx.currentTime);
+    this.compressor.knee.setValueAtTime(3, this.ctx.currentTime);
+    this.compressor.ratio.setValueAtTime(12, this.ctx.currentTime);
+    this.compressor.attack.setValueAtTime(0.002, this.ctx.currentTime);
+    this.compressor.release.setValueAtTime(0.1, this.ctx.currentTime);
+
+    this.normalizationGainNode = this.ctx.createGain();
+    this.applyNormalizationParams();
+
     this.gainNode = this.ctx.createGain();
     this.gainNode.gain.value = this.targetVolume;
 
-    let head: AudioNode = this.sourceNode;
-    for (const f of this.filters) {
-      head.connect(f);
-      head = f;
+    srcA.connect(gainA);
+    srcB.connect(gainB);
+    gainA.connect(this.filters[0]);
+    gainB.connect(this.filters[0]);
+    for (let i = 0; i < this.filters.length - 1; i += 1) {
+      this.filters[i].connect(this.filters[i + 1]);
     }
-    head.connect(this.analyser);
-    this.analyser.connect(this.gainNode);
+    this.filters[this.filters.length - 1].connect(this.analyser);
+    this.analyser.connect(this.compressor);
+    this.compressor.connect(this.normalizationGainNode);
+    this.normalizationGainNode.connect(this.gainNode);
     this.gainNode.connect(this.ctx.destination);
   }
 
+  private applyNormalizationParams(): void {
+    const fmt = this.currentAudioFormat;
+    this.currentNormalizationDecision = computeNormalizationGain({
+      enabled: this.volumeNormalizationEnabled,
+      replayGainDb: fmt?.replaygainTrackGainDb,
+      replayGainPeak: fmt?.replaygainTrackPeak,
+      measuredRmsDbfs: fmt?.measuredRmsDbfs,
+      measuredPeakLinear: fmt?.measuredPeakLinear,
+    });
+    if (this.ctx && this.normalizationGainNode) {
+      const now = this.ctx.currentTime;
+      this.normalizationGainNode.gain.cancelScheduledValues(now);
+      this.normalizationGainNode.gain.setValueAtTime(
+        this.currentNormalizationDecision.appliedLinearGain,
+        now,
+      );
+    }
+  }
+
+  public setInspectedAudioFormat(fmt: InspectedAudioFormat | null): void {
+    this.currentAudioFormat = fmt;
+    this.applyNormalizationParams();
+  }
+
+  public getNormalizationDecision(): NormalizationDecision {
+    return this.currentNormalizationDecision;
+  }
+
+  public getOutputSampleRateHz(): number | null {
+    return this.ctx?.sampleRate ?? null;
+  }
+
+  public getOutputDeviceInfo(): { id: string; label: string } {
+    return { id: this.activeOutputId, label: this.activeOutputLabel };
+  }
+
+  public async refreshOutputDeviceInfo(): Promise<{ id: string; label: string }> {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices) {
+        const list = await navigator.mediaDevices.enumerateDevices();
+        const outputs = list.filter((d) => d.kind === 'audiooutput');
+        const chosen = outputs.find((d) => d.deviceId === 'default') ?? outputs[0];
+        if (chosen) {
+          this.activeOutputId = chosen.deviceId || 'default';
+          this.activeOutputLabel = chosen.label?.trim() || 'Output Default';
+        }
+      }
+    } catch {
+      // keep default
+    }
+    return this.getOutputDeviceInfo();
+  }
+
+  public setCrossfadeSec(seconds: number): void {
+    this.crossfadeSec = clampCrossfadeSec(seconds);
+    if (this.crossfadeSec === 0) {
+      this.cancelActiveCrossfade();
+    }
+  }
+
+  public getCrossfadeSec(): number {
+    return this.crossfadeSec;
+  }
+
   public setCrossfadeEnabled(enabled: boolean): void {
-    this.crossfadeEnabled = enabled;
+    this.setCrossfadeSec(enabled ? (this.crossfadeSec > 0 ? this.crossfadeSec : 3) : 0);
+  }
+
+  public setVolumeNormalizationEnabled(enabled: boolean): void {
+    this.volumeNormalizationEnabled = enabled;
+    this.applyNormalizationParams();
+  }
+
+  public cancelActiveCrossfade(): void {
+    if (this.crossfadeTimer !== null) {
+      window.clearTimeout(this.crossfadeTimer);
+      this.crossfadeTimer = null;
+    }
+    this.crossfadeInProgress = false;
+    const inactiveIdx: 0 | 1 = this.activeDeckIdx === 0 ? 1 : 0;
+    const inactiveDeck = this.decks[inactiveIdx];
+    inactiveDeck.pause();
+    if (inactiveDeck.getAttribute('src')) {
+      inactiveDeck.removeAttribute('src');
+      inactiveDeck.load();
+    }
+    if (this.ctx) {
+      const now = this.ctx.currentTime;
+      const activeGain = this.deckGains[this.activeDeckIdx];
+      const inactiveGain = this.deckGains[inactiveIdx];
+      if (activeGain) {
+        activeGain.gain.cancelScheduledValues(now);
+        activeGain.gain.setValueAtTime(1, now);
+      }
+      if (inactiveGain) {
+        inactiveGain.gain.cancelScheduledValues(now);
+        inactiveGain.gain.setValueAtTime(0, now);
+      }
+    }
+  }
+
+  private maybeStartDualDeckCrossfade(posMs: number, durMs: number): void {
+    if (this.crossfadeSec <= 0 || this.crossfadeInProgress || !this.isPlayingState) return;
+    if (!this.activeTrack || this.activeTrack.source === 'youtube' || this.activeTrack.isLive) return;
+    if (this.callbacks.isSleepEndOfTrackActive?.()) return;
+    const nextCandidate = this.callbacks.getNextTrackForCrossfade?.();
+    if (!nextCandidate || nextCandidate.track.source === 'youtube' || nextCandidate.track.isLive) return;
+
+    const plan = planCrossfadeTransition({
+      requestedSec: this.crossfadeSec,
+      currentDurationMs: durMs,
+      nextDurationMs: nextCandidate.track.durationMs,
+      isLive: Boolean(this.activeTrack.isLive),
+      nextIsLive: Boolean(nextCandidate.track.isLive),
+      sleepEndOfTrack: Boolean(this.callbacks.isSleepEndOfTrackActive?.()),
+      deviceHandoff: !this.isOutputActive,
+      dualSourceSupported: Boolean(this.ctx && this.deckGains[0] && this.deckGains[1]),
+    });
+    if (plan.mode !== 'dual_source_crossfade' || plan.effectiveMs <= 0) return;
+
+    const remainingMs = durMs - posMs;
+    if (remainingMs > plan.effectiveMs || remainingMs < 250) return;
+
+    const overlapSec = Math.max(0.25, Math.min(plan.effectiveMs, remainingMs) / 1000);
+    const outIdx = this.activeDeckIdx;
+    const inIdx: 0 | 1 = outIdx === 0 ? 1 : 0;
+    const outGain = this.deckGains[outIdx];
+    const inGain = this.deckGains[inIdx];
+    const inDeck = this.decks[inIdx];
+    if (!this.ctx || !outGain || !inGain) return;
+
+    this.crossfadeInProgress = true;
+    inDeck.src = nextCandidate.url;
+    inDeck.currentTime = 0;
+
+    const now = this.ctx.currentTime;
+    outGain.gain.cancelScheduledValues(now);
+    outGain.gain.setValueAtTime(1, now);
+    outGain.gain.linearRampToValueAtTime(0, now + overlapSec);
+
+    inGain.gain.cancelScheduledValues(now);
+    inGain.gain.setValueAtTime(0, now);
+    inGain.gain.linearRampToValueAtTime(1, now + overlapSec);
+
+    void inDeck.play().catch(() => {
+      this.cancelActiveCrossfade();
+    });
+
+    this.crossfadeTimer = window.setTimeout(() => {
+      if (!this.crossfadeInProgress) return;
+      this.crossfadeTimer = null;
+      this.crossfadeInProgress = false;
+      const prevDeck = this.decks[outIdx];
+      prevDeck.pause();
+      if (prevDeck.getAttribute('src')) {
+        prevDeck.removeAttribute('src');
+        prevDeck.load();
+      }
+      this.activeDeckIdx = inIdx;
+      this.activeTrack = nextCandidate.track;
+      this.currentAudioFormat = null;
+      this.applyNormalizationParams();
+      this.updateMediaSession(nextCandidate.track);
+      this.callbacks.onDualSourceCrossfadeCommitted?.(nextCandidate.track);
+    }, Math.round(overlapSec * 1000));
   }
 
   public setNativeSleepTimer(minutes: number): void {
@@ -509,9 +748,15 @@ export class WebAudioPlayerEngine {
     }
   }
 
+  public mediaDurationMs(): number | null {
+    if (this.activeTrack?.source === 'youtube' || this.hasNativeAndroidAudio()) return null;
+    return Number.isFinite(this.audio.duration) ? Math.round(this.audio.duration * 1000) : null;
+  }
+
   public setOutputActive(active: boolean): void {
     this.isOutputActive = active;
     if (!active) {
+      this.cancelActiveCrossfade();
       this.stopHtmlAudioCompletely();
       this.clearYoutube();
       try {
@@ -524,14 +769,7 @@ export class WebAudioPlayerEngine {
   }
 
   private static qualityBadgeFor(track: TrackItem, offlineIds: Set<string>): string {
-    if (track.source === 'offline' || offlineIds.has(track.id)) return 'Offline HD';
-    if (track.source === 'archive_flac') {
-      return track.fileExt === 'mp3' ? 'Archive MP3' : 'FLAC Lossless';
-    }
-    if (track.source === 'radio_flac') return 'Radio FLAC';
-    if (track.source === 'audius') return '320 kbps';
-    if (track.source === 'youtube') return 'YouTube';
-    return 'HD Audio';
+    return getHonestAudioLabel(track, offlineIds.has(track.id));
   }
 
   public async loadAndPlay(
@@ -608,21 +846,24 @@ export class WebAudioPlayerEngine {
       return;
     }
 
+    this.cancelActiveCrossfade();
     this.ensureAudioGraph();
     const isNewSource = !sameTrack || this.audio.src !== targetUrl;
     if (isNewSource) {
+      this.currentAudioFormat = null;
+      this.applyNormalizationParams();
       this.audio.src = targetUrl;
       this.audio.load();
     }
-    if (!track.isLive && startPosMs > 1000) {
+    if (!track.isLive && (startPosMs > 0 || !isNewSource)) {
       this.seekMs(startPosMs);
     }
     if (shouldPlay) {
-      if (isNewSource && this.crossfadeEnabled && this.ctx && this.gainNode) {
+      if (this.ctx && this.gainNode) {
         const now = this.ctx.currentTime;
         this.gainNode.gain.cancelScheduledValues(now);
-        this.gainNode.gain.setValueAtTime(0.05, now);
-        this.gainNode.gain.linearRampToValueAtTime(this.targetVolume, now + 1.2);
+        // Always start at full target volume (no fake 1-source fade when 0s gapless or manual track switch!)
+        this.gainNode.gain.setValueAtTime(this.targetVolume, now);
       }
       try {
         await this.audio.play();
@@ -675,6 +916,7 @@ export class WebAudioPlayerEngine {
       }
       void this.audio.play().catch(() => {});
     } else {
+      this.cancelActiveCrossfade();
       this.audio.pause();
     }
   }
@@ -709,6 +951,7 @@ export class WebAudioPlayerEngine {
   }
 
   public seekMs(ms: number): void {
+    this.cancelActiveCrossfade();
     if (!this.isOutputActive || !this.activeTrack || this.activeTrack.isLive) return;
     const clampedMs = Math.max(0, ms);
     this.nativePosMs = clampedMs;
@@ -737,7 +980,9 @@ export class WebAudioPlayerEngine {
   public setVolume(vol: number): void {
     const clamped = Math.max(0, Math.min(1, vol));
     this.targetVolume = clamped;
-    this.audio.volume = clamped;
+    this.decks.forEach((d) => {
+      d.volume = clamped;
+    });
     if (this.gainNode && this.ctx) {
       this.gainNode.gain.setValueAtTime(clamped, this.ctx.currentTime);
     }

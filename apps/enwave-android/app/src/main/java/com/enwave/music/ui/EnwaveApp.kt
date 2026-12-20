@@ -2,19 +2,25 @@ package com.enwave.music.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
@@ -45,10 +51,13 @@ import com.enwave.music.ui.screens.DownloadsDetailScreen
 import com.enwave.music.ui.screens.HistoryDetailScreen
 import com.enwave.music.ui.screens.HomeScreen
 import com.enwave.music.ui.screens.LibraryScreen
+import com.enwave.music.ui.screens.NowPlayingLogic
 import com.enwave.music.ui.screens.NowPlayingScreen
 import com.enwave.music.ui.screens.PlaylistDetailScreen
+import com.enwave.music.ui.screens.RecallScreen
 import com.enwave.music.ui.screens.SearchScreen
 import com.enwave.music.ui.screens.SimpleTrackCollectionScreen
+import com.enwave.music.ui.screens.rememberReducedMotion
 import com.enwave.music.ui.theme.EnwaveColors
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -61,6 +70,8 @@ fun EnwaveApp(
     val backStack by viewModel.backStack.collectAsState()
     val currentDest = backStack.lastOrNull() ?: NavDestination.Home
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsState()
+    val reducedMotion = rememberReducedMotion()
+    val overlayAnimMs = NowPlayingLogic.transitionDurationMs(reducedMotion, 180)
 
     val activeTrackStatus by remember(viewModel) {
         viewModel.playbackState
@@ -75,6 +86,7 @@ fun EnwaveApp(
     val favoriteIds by viewModel.favoriteIds.collectAsState()
     val playlists by viewModel.playlists.collectAsState()
     val history by viewModel.history.collectAsState()
+    val recallSummary by viewModel.recallSummary.collectAsState()
     val offlineRecords by viewModel.offlineRecords.collectAsState()
     val downloadsMap by viewModel.downloadProgress.collectAsState()
     val remoteSync by viewModel.remoteSync.collectAsState()
@@ -87,12 +99,13 @@ fun EnwaveApp(
     val searchFilter by viewModel.searchFilter.collectAsState()
     val searchResults by viewModel.searchResults.collectAsState()
     val searching by viewModel.searching.collectAsState()
+    val searchError by viewModel.searchError.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
 
     val actionSheetTrack by viewModel.actionSheetTrack.collectAsState()
     val playlistPickerTrack by viewModel.playlistPickerTrack.collectAsState()
     val showSettings by viewModel.showSettings.collectAsState()
-    val toastMessage by viewModel.toastMessage.collectAsState()
+    val toast by viewModel.toast.collectAsState()
 
     val downloadedIds = remember(offlineRecords) { offlineRecords.map { it.track.id }.toSet() }
 
@@ -123,18 +136,22 @@ fun EnwaveApp(
                         history = history,
                         favoriteIds = favoriteIds,
                         downloadedIds = downloadedIds,
-                        qualityBadge = settings.preferredQuality.label,
                         desktopConnected = remoteSync.connected,
                         onOpenSettings = { viewModel.setShowSettings(true) },
                         onRefresh = { viewModel.loadHomeData(forceRefresh = true) },
+                        onPrimaryPlay = { viewModel.playHomePrimaryCta() },
+                        onSaveOnboarding = { artists, genres, dismissed ->
+                            viewModel.saveOnboardingPreferences(artists, genres, dismissed)
+                        },
+                        onToggleOnboardingExpanded = { viewModel.setOnboardingExpanded(it) },
                         onOpenCatalog = { viewModel.openCatalog(it) },
-                        onOpenFavorites = { viewModel.openFavorites() },
                         onOpenDownloads = { viewModel.openDownloads() },
                         onOpenHistory = { viewModel.openHistory() },
                         onPlayTrack = { viewModel.player.playTrack(it) },
                         onPlayCatalogTracks = { list, idx -> viewModel.player.playQueue(list, idx) },
                         onToggleFavorite = { viewModel.toggleFavorite(it) },
-                        onMoreTrack = { viewModel.openActionSheet(it) }
+                        onMoreTrack = { viewModel.openActionSheet(it) },
+                        onAddToQueue = { viewModel.addToQueueWithUndo(it) }
                     )
 
                     NavDestination.Search -> SearchScreen(
@@ -142,6 +159,7 @@ fun EnwaveApp(
                         filter = searchFilter,
                         results = searchResults,
                         searching = searching,
+                        searchError = searchError,
                         searchHistory = searchHistory,
                         currentTrackId = currentTrackId,
                         isPlaying = isPlaying,
@@ -153,9 +171,11 @@ fun EnwaveApp(
                         onFilterChange = { viewModel.setSearchFilter(it) },
                         onRemoveHistory = { viewModel.removeSearchHistoryItem(it) },
                         onOpenCatalog = { viewModel.openCatalog(it) },
-                        onPlayFromList = { list, idx -> viewModel.player.playQueue(list, idx) },
+                        onPlayTrack = { viewModel.player.playTrack(it) },
+                        onPlayAllResults = { viewModel.player.playSearchResults(it) },
                         onToggleFavorite = { viewModel.toggleFavorite(it) },
-                        onMoreTrack = { viewModel.openActionSheet(it) }
+                        onMoreTrack = { viewModel.openActionSheet(it) },
+                        onAddToQueue = { viewModel.addToQueueWithUndo(it) }
                     )
 
                     NavDestination.Library -> LibraryScreen(
@@ -166,6 +186,7 @@ fun EnwaveApp(
                         onOpenFavorites = { viewModel.openFavorites() },
                         onOpenDownloads = { viewModel.openDownloads() },
                         onOpenHistory = { viewModel.openHistory() },
+                        onOpenRecall = { viewModel.openRecall() },
                         onOpenPlaylist = { viewModel.openPlaylist(it) },
                         onCreatePlaylist = { viewModel.createPlaylist(it) },
                         onDeletePlaylist = { viewModel.deletePlaylist(it) }
@@ -182,7 +203,8 @@ fun EnwaveApp(
                         onBack = { viewModel.handleStepBack() },
                         onPlayAll = { list, idx, shuf -> viewModel.player.playQueue(list, idx, shuf) },
                         onToggleFavorite = { viewModel.toggleFavorite(it) },
-                        onMoreTrack = { viewModel.openActionSheet(it) }
+                        onMoreTrack = { viewModel.openActionSheet(it) },
+                        onAddToQueue = { viewModel.addToQueueWithUndo(it) }
                     )
 
                     NavDestination.Favorites -> SimpleTrackCollectionScreen(
@@ -198,7 +220,8 @@ fun EnwaveApp(
                         onBack = { viewModel.handleStepBack() },
                         onPlayAll = { list, idx, shuf -> viewModel.player.playQueue(list, idx, shuf) },
                         onToggleFavorite = { viewModel.toggleFavorite(it) },
-                        onMoreTrack = { viewModel.openActionSheet(it) }
+                        onMoreTrack = { viewModel.openActionSheet(it) },
+                        onAddToQueue = { viewModel.addToQueueWithUndo(it) }
                     )
 
                     NavDestination.Downloads -> DownloadsDetailScreen(
@@ -211,7 +234,8 @@ fun EnwaveApp(
                         onPlayAll = { list, idx, shuf -> viewModel.player.playQueue(list, idx, shuf) },
                         onToggleFavorite = { viewModel.toggleFavorite(it) },
                         onMoreTrack = { viewModel.openActionSheet(it) },
-                        onDeleteOffline = { viewModel.deleteOfflineTrack(it) }
+                        onDeleteOffline = { viewModel.deleteOfflineTrack(it) },
+                        onAddToQueue = { viewModel.addToQueueWithUndo(it) }
                     )
 
                     NavDestination.History -> HistoryDetailScreen(
@@ -224,7 +248,16 @@ fun EnwaveApp(
                         onBack = { viewModel.handleStepBack() },
                         onPlayAll = { list, idx, shuf -> viewModel.player.playQueue(list, idx, shuf) },
                         onToggleFavorite = { viewModel.toggleFavorite(it) },
-                        onMoreTrack = { viewModel.openActionSheet(it) }
+                        onMoreTrack = { viewModel.openActionSheet(it) },
+                        onAddToQueue = { viewModel.addToQueueWithUndo(it) }
+                    )
+
+                    NavDestination.Recall -> RecallScreen(
+                        summary = recallSummary,
+                        onBack = { viewModel.handleStepBack() },
+                        onSelectWindow = { viewModel.loadRecallSummary(it) },
+                        onToggleRecording = { viewModel.setRecallRecordingEnabled(it) },
+                        onConfirmClearRecall = { viewModel.clearRecallData() }
                     )
 
                     is NavDestination.Playlist -> PlaylistDetailScreen(
@@ -238,7 +271,8 @@ fun EnwaveApp(
                         onPlayAll = { list, idx, shuf -> viewModel.player.playQueue(list, idx, shuf) },
                         onToggleFavorite = { viewModel.toggleFavorite(it) },
                         onMoreTrack = { viewModel.openActionSheet(it) },
-                        onRemoveFromPlaylist = { plId, tId -> viewModel.removeTrackFromPlaylist(plId, tId) }
+                        onRemoveFromPlaylist = { plId, tId -> viewModel.removeTrackFromPlaylist(plId, tId) },
+                        onAddToQueue = { viewModel.addToQueueWithUndo(it) }
                     )
                 }
             }
@@ -285,6 +319,7 @@ fun EnwaveApp(
                         currentDest == NavDestination.Favorites ||
                         currentDest == NavDestination.Downloads ||
                         currentDest == NavDestination.History ||
+                        currentDest == NavDestination.Recall ||
                         currentDest is NavDestination.Playlist,
                     onClick = { viewModel.navigateToTab(NavDestination.Library) },
                     icon = { Icon(Icons.Rounded.LibraryMusic, contentDescription = "Pustaka") },
@@ -294,11 +329,11 @@ fun EnwaveApp(
             }
         }
 
-        // Fullscreen 120Hz NowPlaying Overlay (isolated recomposition scope)
+        // Fullscreen NowPlaying Overlay (120–220ms transition, respects system reduced-motion)
         AnimatedVisibility(
             visible = isPlayerExpanded && currentTrackId != null,
-            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+            enter = slideInVertically(animationSpec = tween(overlayAnimMs), initialOffsetY = { it }) + fadeIn(tween(overlayAnimMs)),
+            exit = slideOutVertically(animationSpec = tween(overlayAnimMs), targetOffsetY = { it }) + fadeOut(tween(overlayAnimMs))
         ) {
             NowPlayingScreenHost(
                 viewModel = viewModel,
@@ -309,11 +344,11 @@ fun EnwaveApp(
             )
         }
 
-        // Toast Pill
+        // Toast Pill (with optional Undo action button)
         val playbackError by remember(viewModel) {
             viewModel.playbackState.map { it.errorMessage }.distinctUntilChanged()
         }.collectAsState(initial = null)
-        val toastText = toastMessage ?: playbackError
+        val toastText = toast?.message ?: playbackError
         AnimatedVisibility(
             visible = !toastText.isNullOrBlank(),
             enter = fadeIn(),
@@ -321,21 +356,38 @@ fun EnwaveApp(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 12.dp, start = 20.dp, end = 20.dp)
+                .padding(top = 12.dp, start = 16.dp, end = 16.dp)
         ) {
-            Box(
+            Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(20.dp))
                     .background(EnwaveColors.SurfaceHigh)
-                    .border(1.dp, EnwaveColors.Accent.copy(alpha = 0.6f), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 16.dp, vertical = 9.dp)
+                    .border(1.dp, EnwaveColors.Accent.copy(alpha = 0.65f), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
                     text = toastText.orEmpty(),
                     color = EnwaveColors.TextPrimary,
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
+                val actionLabel = toast?.actionLabel
+                val onAction = toast?.onAction
+                if (!actionLabel.isNullOrBlank() && onAction != null) {
+                    Text(
+                        text = actionLabel,
+                        color = EnwaveColors.Emerald,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onAction)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
             }
         }
     }
@@ -353,15 +405,19 @@ fun EnwaveApp(
                 viewModel.showToast("Akan diputar berikutnya")
             },
             onAddToQueue = {
-                viewModel.player.addToQueue(tr)
-                viewModel.showToast("Ditambahkan ke antrean")
+                viewModel.addToQueueWithUndo(tr)
             },
             onToggleFavorite = { viewModel.toggleFavorite(tr) },
             onAddToPlaylist = { viewModel.openPlaylistPicker(tr) },
             onDownloadOrDelete = {
                 if (isDl) viewModel.deleteOfflineTrack(tr.id)
                 else viewModel.downloadTrack(tr)
-            }
+            },
+            onStartTrackRadio = { viewModel.startTrackRadio(tr) },
+            onStartArtistRadio = { viewModel.startArtistRadio(tr) },
+            onLessLikeThis = { viewModel.submitSoftFeedback(tr, com.enwave.music.model.FeedbackKind.LESS_LIKE_THIS) },
+            onLessArtist = { viewModel.submitSoftFeedback(tr, com.enwave.music.model.FeedbackKind.LESS_ARTIST) },
+            onBlockTrack = { viewModel.blockTrackExplicitly(tr) }
         )
     }
 
@@ -378,12 +434,17 @@ fun EnwaveApp(
 
     // Settings Dialog
     if (showSettings) {
+        val tempCacheBytes by viewModel.temporaryCacheBytes.collectAsState()
         SettingsDialog(
             settings = settings,
             remoteSync = remoteSync,
+            temporaryCacheBytes = tempCacheBytes,
             onDismiss = { viewModel.setShowSettings(false) },
             onSave = { viewModel.saveSettings(it) },
-            onHandoff = { viewModel.handoffToDevice(it) }
+            onHandoff = { viewModel.handoffToDevice(it) },
+            onClearTemporaryCache = { viewModel.clearTemporaryCache() },
+            onExportLibraryJson = { cb -> viewModel.exportLibraryBackupJson(cb) },
+            onImportLibraryJson = { raw, cb -> viewModel.importLibraryBackupJson(raw, cb) }
         )
     }
 }
@@ -414,9 +475,12 @@ private fun NowPlayingScreenHost(
     remoteSync: com.enwave.music.data.RemoteSyncSnapshot
 ) {
     val playbackState by viewModel.playbackState.collectAsState()
+    val nowPlayingMode by viewModel.nowPlayingMode.collectAsState()
     val cur = playbackState.currentTrack
     NowPlayingScreen(
         state = playbackState,
+        mode = nowPlayingMode,
+        onSelectMode = { viewModel.setNowPlayingMode(it) },
         preferredQuality = preferredQuality,
         isFavorite = cur != null && cur.id in favoriteIds,
         isDownloaded = cur != null && cur.id in downloadedIds,
@@ -436,8 +500,14 @@ private fun NowPlayingScreenHost(
         onResetLyricOffset = { viewModel.player.resetLyricOffset() },
         onJumpToQueueIndex = { viewModel.player.jumpToQueueIndex(it) },
         onRemoveFromQueue = { viewModel.player.removeFromQueue(it) },
-        onClearUpcoming = { viewModel.player.clearUpcomingQueue() },
+        onRemoveQueueEntry = { viewModel.player.removeQueueEntry(it) },
+        onClearUpcoming = { viewModel.clearUpcomingWithUndo() },
         onToggleAutoPlay = { viewModel.player.setAutoPlayEnabled(it) },
+        onToggleCrossfade = { viewModel.player.setCrossfadeEnabled(it) },
+        onSelectCrossfadeSec = { viewModel.player.setCrossfadeSec(it) },
+        onToggleVolumeNormalization = { viewModel.player.setVolumeNormalizationEnabled(it) },
+        onSelectRecommendationMode = { viewModel.player.setRecommendationMode(it) },
+        onReplaceAutoPlayEntry = { viewModel.player.replaceAutoPlayEntry(it) },
         onSelectQuality = { viewModel.updatePreferredQuality(it) },
         onApplyEq = { viewModel.player.applyEq(it) },
         onSelectSleepTimer = { viewModel.player.setSleepTimer(it) },

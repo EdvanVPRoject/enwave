@@ -3,12 +3,20 @@ package com.enwave.music.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.enwave.music.EnwaveApplication
+import com.enwave.music.data.CandidateOrigin
+import com.enwave.music.data.HomeFeedBuilder
+import com.enwave.music.data.HomePrimaryAction
+import com.enwave.music.data.MetadataSanitizer
+import com.enwave.music.data.RecommendationCandidate
+import com.enwave.music.data.RecommendationEngine
+import com.enwave.music.data.RecommendationSeed
 import com.enwave.music.model.AppSettings
 import com.enwave.music.model.AudioQuality
 import com.enwave.music.model.CatalogDetail
 import com.enwave.music.model.PlayHistoryEntry
 import com.enwave.music.model.PlaylistDetail
 import com.enwave.music.model.PlaylistSummary
+import com.enwave.music.model.RecommendationMode
 import com.enwave.music.model.TrackItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,6 +37,7 @@ sealed class NavDestination {
     data object Favorites : NavDestination()
     data object Downloads : NavDestination()
     data object History : NavDestination()
+    data object Recall : NavDestination()
     data class Playlist(val playlistId: String) : NavDestination()
 }
 
@@ -40,14 +49,36 @@ enum class SearchFilter(val label: String) {
     DOWNLOADABLE("Bisa Diunduh")
 }
 
+data class ToastNotification(
+    val message: String,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null
+)
+
 data class HomeUiState(
     val loading: Boolean = true,
+    val offlineError: Boolean = false,
     val viralId: CatalogDetail? = null,
     val viralGlobal: CatalogDetail? = null,
     val viralSocial: CatalogDetail? = null,
     val indieId: CatalogDetail? = null,
     val acousticChill: CatalogDetail? = null,
-    val radioLive: List<TrackItem> = emptyList()
+    val radioLive: List<TrackItem> = emptyList(),
+    val primaryAction: HomePrimaryAction = HomePrimaryAction(
+        title = "Mulai Wave",
+        subtitle = "Pilih lagu atau buka pencarian",
+        buttonLabel = "Mulai Wave"
+    ),
+    val recentlyPlayed: List<TrackItem> = emptyList(),
+    val forYouTracks: List<TrackItem> = emptyList(),
+    val artistSpotlightTitle: String? = null,
+    val artistSpotlightTracks: List<TrackItem> = emptyList(),
+    val discoverTracks: List<TrackItem> = emptyList(),
+    val forgottenFavorites: List<TrackItem> = emptyList(),
+    val onboardingDismissed: Boolean = false,
+    val onboardingExpanded: Boolean = false,
+    val onboardingArtists: List<String> = emptyList(),
+    val onboardingGenres: List<String> = emptyList()
 )
 
 class EnwaveViewModel : ViewModel() {
@@ -70,6 +101,9 @@ class EnwaveViewModel : ViewModel() {
     private val _isPlayerExpanded = MutableStateFlow(false)
     val isPlayerExpanded: StateFlow<Boolean> = _isPlayerExpanded.asStateFlow()
 
+    private val _nowPlayingMode = MutableStateFlow(db.loadNowPlayingMode())
+    val nowPlayingMode: StateFlow<com.enwave.music.model.NowPlayingMode> = _nowPlayingMode.asStateFlow()
+
     private val _settings = MutableStateFlow(db.loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
@@ -84,6 +118,9 @@ class EnwaveViewModel : ViewModel() {
 
     private val _history = MutableStateFlow<List<PlayHistoryEntry>>(emptyList())
     val history: StateFlow<List<PlayHistoryEntry>> = _history.asStateFlow()
+
+    private val _recallSummary = MutableStateFlow(com.enwave.music.data.RecallSummary())
+    val recallSummary: StateFlow<com.enwave.music.data.RecallSummary> = _recallSummary.asStateFlow()
 
     private val _searchHistory = MutableStateFlow<List<String>>(emptyList())
     val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
@@ -112,6 +149,11 @@ class EnwaveViewModel : ViewModel() {
     private val _searching = MutableStateFlow(false)
     val searching: StateFlow<Boolean> = _searching.asStateFlow()
 
+    private val _searchError = MutableStateFlow<String?>(null)
+    val searchError: StateFlow<String?> = _searchError.asStateFlow()
+
+    private var searchGeneration: Long = 0L
+
     private val _actionSheetTrack = MutableStateFlow<TrackItem?>(null)
     val actionSheetTrack: StateFlow<TrackItem?> = _actionSheetTrack.asStateFlow()
 
@@ -121,13 +163,20 @@ class EnwaveViewModel : ViewModel() {
     private val _showSettings = MutableStateFlow(false)
     val showSettings: StateFlow<Boolean> = _showSettings.asStateFlow()
 
-    private val _toastMessage = MutableStateFlow<String?>(null)
-    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+    private val _temporaryCacheBytes = MutableStateFlow(0L)
+    val temporaryCacheBytes: StateFlow<Long> = _temporaryCacheBytes.asStateFlow()
 
+    private var cachedPlaylistTracksForOfflineSearch: List<TrackItem> = emptyList()
+
+    private val _toast = MutableStateFlow<ToastNotification?>(null)
+    val toast: StateFlow<ToastNotification?> = _toast.asStateFlow()
+
+    private var toastJob: Job? = null
     private var searchJob: Job? = null
     private var lastHistoryTrackId: String? = null
 
     init {
+        hydrateSavedSessionPaused()
         refreshLocalData()
         loadHomeData()
         viewModelScope.launch {
@@ -142,12 +191,50 @@ class EnwaveViewModel : ViewModel() {
         }
     }
 
-    fun showToast(msg: String) {
-        _toastMessage.value = msg
-        viewModelScope.launch {
-            delay(2600L)
-            if (_toastMessage.value == msg) _toastMessage.value = null
+    /**
+     * A2: Hydrate persisted playback session in PAUSED state on cold app start so Home shows
+     * "Lanjutkan" with cover, title, and progress without starting any spontaneous audio.
+     */
+    private fun hydrateSavedSessionPaused() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = db.loadPlaybackSession() ?: return@launch
+            val plan = com.enwave.music.player.SessionPersistenceCoordinator.prepareRestore(
+                saved = saved,
+                offlineFileExists = { url ->
+                    when {
+                        url.startsWith("file://") -> java.io.File(android.net.Uri.parse(url).path.orEmpty()).exists()
+                        url.startsWith("/") -> java.io.File(url).exists()
+                        else -> true
+                    }
+                },
+                fallbackResolver = { tr ->
+                    tr.downloadUrl?.takeIf { it.startsWith("http") }?.let { url ->
+                        tr.copy(
+                            source = if (tr.id.startsWith("archive:")) com.enwave.music.model.TrackSource.ARCHIVE_FLAC else com.enwave.music.model.TrackSource.AUDIUS,
+                            streamUrl = url
+                        )
+                    }
+                }
+            ) ?: return@launch
+            lastHistoryTrackId = plan.activeTrack.id
+            player.seedRestoredPausedState(plan)
+            refreshPersonalizedHomeSections()
         }
+    }
+
+    fun showToast(msg: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+        toastJob?.cancel()
+        val note = ToastNotification(msg, actionLabel, onAction)
+        _toast.value = note
+        toastJob = viewModelScope.launch {
+            delay(if (actionLabel != null) 4500L else 2600L)
+            if (_toast.value == note) _toast.value = null
+        }
+    }
+
+    fun dismissToast() {
+        toastJob?.cancel()
+        _toast.value = null
     }
 
     fun refreshLocalData() {
@@ -177,23 +264,25 @@ class EnwaveViewModel : ViewModel() {
             val hasAnyCurrent = _homeState.value.viralId?.tracks?.isNotEmpty() == true
             if (!hasAnyCurrent) {
                 val cached = withContext(Dispatchers.IO) {
+                    val taste = db.loadTasteProfile()
                     HomeUiState(
                         loading = true,
+                        offlineError = false,
                         viralId = db.loadCachedCatalog("viral-id"),
                         viralGlobal = db.loadCachedCatalog("viral-global"),
                         viralSocial = db.loadCachedCatalog("viral-social"),
                         indieId = db.loadCachedCatalog("indie-id"),
                         acousticChill = db.loadCachedCatalog("acoustic-chill"),
-                        radioLive = _homeState.value.radioLive
+                        radioLive = _homeState.value.radioLive,
+                        onboardingDismissed = db.isOnboardingDismissed(),
+                        onboardingArtists = taste.onboardingArtists,
+                        onboardingGenres = taste.onboardingGenres
                     )
                 }
-                if (cached.viralId != null || cached.viralGlobal != null) {
-                    _homeState.value = cached
-                } else {
-                    _homeState.update { it.copy(loading = true) }
-                }
+                _homeState.value = cached
+                refreshPersonalizedHomeSections()
             } else {
-                _homeState.update { it.copy(loading = true) }
+                _homeState.update { it.copy(loading = true, offlineError = false) }
             }
 
             val quality = _settings.value.preferredQuality
@@ -214,10 +303,11 @@ class EnwaveViewModel : ViewModel() {
             }
             val radioJob = async(Dispatchers.IO) { api.searchRadioFlac("") }
 
-            // Show Viral ID and Radio progressively as soon as ready instead of blocking on slowest request
+            // Update each section independently as soon as ready
             val viralId = viralIdJob.await()
             if (viralId.tracks.isNotEmpty()) {
-                _homeState.update { it.copy(viralId = viralId) }
+                _homeState.update { it.copy(viralId = viralId, offlineError = false) }
+                refreshPersonalizedHomeSections()
             }
             val radio = radioJob.await()
             if (radio.isNotEmpty()) {
@@ -230,17 +320,217 @@ class EnwaveViewModel : ViewModel() {
             val acoustic = acousticJob.await()
 
             _homeState.update { prev ->
-                HomeUiState(
+                val resolvedViralId = viralId.takeIf { it.tracks.isNotEmpty() } ?: prev.viralId
+                val resolvedGlobal = viralGlobal.takeIf { it.tracks.isNotEmpty() } ?: prev.viralGlobal
+                val resolvedSocial = viralSocial.takeIf { it.tracks.isNotEmpty() } ?: prev.viralSocial
+                val resolvedIndie = indieId.takeIf { it.tracks.isNotEmpty() } ?: prev.indieId
+                val resolvedAcoustic = acoustic.takeIf { it.tracks.isNotEmpty() } ?: prev.acousticChill
+                val resolvedRadio = radio.ifEmpty { prev.radioLive }
+                val allEmpty = resolvedViralId?.tracks.isNullOrEmpty() &&
+                    resolvedGlobal?.tracks.isNullOrEmpty() &&
+                    resolvedIndie?.tracks.isNullOrEmpty() &&
+                    resolvedRadio.isEmpty()
+                prev.copy(
                     loading = false,
-                    viralId = viralId.takeIf { it.tracks.isNotEmpty() } ?: prev.viralId,
-                    viralGlobal = viralGlobal.takeIf { it.tracks.isNotEmpty() } ?: prev.viralGlobal,
-                    viralSocial = viralSocial.takeIf { it.tracks.isNotEmpty() } ?: prev.viralSocial,
-                    indieId = indieId.takeIf { it.tracks.isNotEmpty() } ?: prev.indieId,
-                    acousticChill = acoustic.takeIf { it.tracks.isNotEmpty() } ?: prev.acousticChill,
-                    radioLive = radio.ifEmpty { prev.radioLive }
+                    offlineError = allEmpty,
+                    viralId = resolvedViralId,
+                    viralGlobal = resolvedGlobal,
+                    viralSocial = resolvedSocial,
+                    indieId = resolvedIndie,
+                    acousticChill = resolvedAcoustic,
+                    radioLive = resolvedRadio
+                )
+            }
+            refreshPersonalizedHomeSections()
+        }
+    }
+
+    private fun refreshPersonalizedHomeSections() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val st = _homeState.value
+            val taste = db.loadTasteProfile()
+            val hist = db.listHistory(40)
+            val favs = db.listFavorites()
+            val offline = offlineRecords.value.map { it.track }
+            val pb = playbackState.value
+
+            val catalogPool = listOfNotNull(
+                st.viralId?.tracks,
+                st.viralGlobal?.tracks,
+                st.viralSocial?.tracks,
+                st.indieId?.tracks,
+                st.acousticChill?.tracks
+            ).flatten()
+
+            val feed = HomeFeedBuilder.build(
+                activeTrack = pb.currentTrack,
+                activePositionMs = pb.positionMs,
+                activeDurationMs = pb.durationMs,
+                history = hist,
+                favorites = favs,
+                offlineTracks = offline,
+                catalogPool = catalogPool,
+                tasteProfile = taste,
+                isOfflineNoCatalog = st.offlineError && catalogPool.isEmpty()
+            )
+
+            _homeState.update { prev ->
+                prev.copy(
+                    primaryAction = feed.primaryAction,
+                    recentlyPlayed = feed.recentlyPlayed,
+                    forYouTracks = feed.forYouTracks,
+                    artistSpotlightTitle = feed.artistSpotlightTitle,
+                    artistSpotlightTracks = feed.artistSpotlightTracks,
+                    discoverTracks = feed.discoverTracks,
+                    forgottenFavorites = feed.forgottenFavorites,
+                    onboardingDismissed = db.isOnboardingDismissed(),
+                    onboardingArtists = taste.onboardingArtists,
+                    onboardingGenres = taste.onboardingGenres
                 )
             }
         }
+    }
+
+    fun setOnboardingExpanded(expanded: Boolean) {
+        _homeState.update { it.copy(onboardingExpanded = expanded) }
+    }
+
+    fun saveOnboardingPreferences(artists: List<String>, genres: List<String>, dismissed: Boolean = true) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.saveOnboardingPreferences(artists, genres, dismissed)
+            _homeState.update {
+                it.copy(
+                    onboardingDismissed = dismissed,
+                    onboardingExpanded = false,
+                    onboardingArtists = artists,
+                    onboardingGenres = genres
+                )
+            }
+            refreshPersonalizedHomeSections()
+            if (artists.isNotEmpty() || genres.isNotEmpty()) {
+                showToast("Pilihan selera tersimpan")
+            }
+        }
+    }
+
+    fun playHomePrimaryCta() {
+        val current = playbackState.value
+        if (current.currentTrack != null) {
+            if (!current.isPlaying) player.togglePlayPause()
+            setPlayerExpanded(true)
+            return
+        }
+        if (_homeState.value.primaryAction.isOfflineFallback) {
+            val offline = offlineRecords.value.map { it.track }
+            if (offline.isNotEmpty()) {
+                player.playQueue(offline, 0)
+                return
+            }
+            openDownloads()
+            return
+        }
+        val fy = _homeState.value.forYouTracks
+        val h = _history.value.firstOrNull()?.track
+        val fav = _favorites.value.firstOrNull()
+        val viral = _homeState.value.viralId?.tracks.orEmpty()
+        val indie = _homeState.value.indieId?.tracks.orEmpty()
+        val offline = offlineRecords.value.map { it.track }
+        val pool = (fy + listOfNotNull(h, fav) + viral + indie + offline)
+            .filter { !it.isLive && it.source != com.enwave.music.model.TrackSource.ITUNES_PREVIEW }
+            .distinctBy { it.id }
+        val seed = pool.firstOrNull()
+        if (seed != null) {
+            player.startWave(
+                seedTrack = seed,
+                initialTracks = pool.drop(1).take(5),
+                onCollectionReplaced = { count ->
+                    showToast(
+                        msg = "Wave dimulai · $count lagu koleksi diganti",
+                        actionLabel = "Urungkan",
+                        onAction = {
+                            player.restoreLastClearedUpcoming()
+                            dismissToast()
+                        }
+                    )
+                }
+            )
+            return
+        }
+        showToast("Belum ada lagu yang siap diputar")
+    }
+
+    fun startTrackRadio(track: TrackItem) {
+        if (track.isLive) {
+            showToast("Radio Lagu tidak tersedia untuk siaran radio live")
+            return
+        }
+        val alreadyPlaying = playbackState.value.currentTrack?.id == track.id
+        player.startTrackRadio(
+            seedTrack = track,
+            onCollectionReplaced = { count ->
+                showToast(
+                    msg = "Radio Lagu dimulai · $count lagu koleksi diganti",
+                    actionLabel = "Urungkan",
+                    onAction = {
+                        player.restoreLastClearedUpcoming()
+                        dismissToast()
+                    }
+                )
+            }
+        )
+        if (alreadyPlaying) {
+            showToast("Radio Lagu dilanjutkan dari ${track.title}")
+        }
+    }
+
+    fun startArtistRadio(track: TrackItem) {
+        if (track.isLive) {
+            showToast("Radio Artis tidak tersedia untuk siaran radio live")
+            return
+        }
+        val primaryNorm = MetadataSanitizer.extractPrimaryArtist(track.artist)
+        val related = RecommendationEngine.relatedArtistsFor(primaryNorm).toSet()
+        val pool = (
+            _homeState.value.forYouTracks +
+            _homeState.value.viralId?.tracks.orEmpty() +
+            _homeState.value.indieId?.tracks.orEmpty() +
+            _favorites.value +
+            offlineRecords.value.map { it.track }
+        ).distinctBy { it.id }.filter { cand ->
+            cand.id != track.id && !cand.isLive && (
+                MetadataSanitizer.extractPrimaryArtist(cand.artist) == primaryNorm ||
+                MetadataSanitizer.extractPrimaryArtist(cand.artist) in related
+            )
+        }
+        player.startArtistRadio(
+            artistName = track.artist,
+            seedTrack = track,
+            initialTracks = pool.take(5),
+            onCollectionReplaced = { count ->
+                showToast(
+                    msg = "Radio Artis ${track.artist} dimulai · $count lagu koleksi diganti",
+                    actionLabel = "Urungkan",
+                    onAction = {
+                        player.restoreLastClearedUpcoming()
+                        dismissToast()
+                    }
+                )
+            }
+        )
+    }
+
+    fun clearUpcomingWithUndo() {
+        val upcomingCount = playbackState.value.upcomingEntries.size
+        if (upcomingCount == 0) return
+        player.clearUpcomingQueue()
+        showToast(
+            msg = "Antrean berikutnya dikosongkan",
+            actionLabel = "Urungkan",
+            onAction = {
+                player.restoreLastClearedUpcoming()
+                dismissToast()
+            }
+        )
     }
 
     // --- Navigation (True Step-Back Stack) ---
@@ -284,6 +574,34 @@ class EnwaveViewModel : ViewModel() {
         pushDestination(NavDestination.History)
     }
 
+    fun openRecall(window: com.enwave.music.data.RecallWindow = _recallSummary.value.window) {
+        _isPlayerExpanded.value = false
+        loadRecallSummary(window)
+        pushDestination(NavDestination.Recall)
+    }
+
+    fun loadRecallSummary(window: com.enwave.music.data.RecallWindow = _recallSummary.value.window) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _recallSummary.value = db.loadRecallSummary(window)
+        }
+    }
+
+    fun setRecallRecordingEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.setRecallRecordingEnabled(enabled)
+            _recallSummary.value = db.loadRecallSummary(_recallSummary.value.window)
+        }
+        showToast(if (enabled) "Pencatatan Recall diaktifkan" else "Pencatatan Recall dijeda")
+    }
+
+    fun clearRecallData() {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.clearRecallData()
+            _recallSummary.value = db.loadRecallSummary(_recallSummary.value.window)
+        }
+        showToast("Data Recall dihapus. Favorit, playlist & unduhan tetap aman.")
+    }
+
     fun openPlaylist(playlistId: String) {
         _isPlayerExpanded.value = false
         pushDestination(NavDestination.Playlist(playlistId))
@@ -298,6 +616,36 @@ class EnwaveViewModel : ViewModel() {
 
     fun setPlayerExpanded(expanded: Boolean) {
         _isPlayerExpanded.value = expanded
+    }
+
+    /**
+     * B1: Switching Now Playing presentation mode (Classic / Lyrics / Focus) persists preference
+     * locally and NEVER restarts audio, resets position, or mutates queue.
+     */
+    fun setNowPlayingMode(mode: com.enwave.music.model.NowPlayingMode) {
+        if (_nowPlayingMode.value == mode) return
+        _nowPlayingMode.value = mode
+        _settings.update { it.copy(nowPlayingMode = mode) }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.saveNowPlayingMode(mode)
+        }
+    }
+
+    fun addToQueueWithUndo(track: TrackItem) {
+        player.addToQueue(track) { insertedEntryId ->
+            if (!insertedEntryId.isNullOrBlank()) {
+                showToast(
+                    msg = "Ditambahkan ke antrean: ${track.title}",
+                    actionLabel = "Urungkan",
+                    onAction = {
+                        player.removeQueueEntry(insertedEntryId)
+                        dismissToast()
+                    }
+                )
+            } else {
+                showToast("Memutar ${track.title}")
+            }
+        }
     }
 
     fun openActionSheet(track: TrackItem) {
@@ -319,6 +667,7 @@ class EnwaveViewModel : ViewModel() {
 
     fun setShowSettings(show: Boolean) {
         _showSettings.value = show
+        if (show) refreshTemporaryCacheSize()
     }
 
     /**
@@ -338,6 +687,10 @@ class EnwaveViewModel : ViewModel() {
             return true
         }
         if (_isPlayerExpanded.value) {
+            if (_nowPlayingMode.value == com.enwave.music.model.NowPlayingMode.FOCUS) {
+                setNowPlayingMode(com.enwave.music.model.NowPlayingMode.CLASSIC)
+                return true
+            }
             _isPlayerExpanded.value = false
             return true
         }
@@ -388,19 +741,48 @@ class EnwaveViewModel : ViewModel() {
         }
     }
 
-    // --- Search ---
+    // --- Progressive Search (instant local matches + network results appended below) ---
+
+    private fun findLocalMatches(query: String): List<TrackItem> {
+        val tokens = query.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return emptyList()
+        val cachedHome = listOfNotNull(
+            _homeState.value.viralId?.tracks,
+            _homeState.value.viralGlobal?.tracks,
+            _homeState.value.indieId?.tracks,
+            _homeState.value.acousticChill?.tracks
+        ).flatten()
+        val localPool = (offlineRecords.value.map { it.track } +
+            _favorites.value +
+            cachedPlaylistTracksForOfflineSearch +
+            _history.value.map { it.track } +
+            cachedHome)
+            .distinctBy { it.id }
+        return localPool.filter { tr ->
+            val hay = "${tr.title} ${tr.artist} ${tr.album.orEmpty()}".lowercase()
+            tokens.all { tok -> hay.contains(tok) }
+        }.take(12)
+    }
 
     fun updateSearchQuery(q: String, immediate: Boolean = false) {
         _searchQuery.value = q
         searchJob?.cancel()
-        if (q.trim().isEmpty()) {
+        searchGeneration++
+        val trimmed = q.trim()
+        if (trimmed.isEmpty()) {
             _searchResults.value = emptyList()
+            _searchError.value = null
             _searching.value = false
             return
         }
+        val myGen = searchGeneration
+        val instantLocal = findLocalMatches(trimmed)
+        _searchResults.value = instantLocal
+        _searchError.value = null
+        _searching.value = true
         searchJob = viewModelScope.launch {
-            if (!immediate) delay(360L)
-            executeSearch(q.trim())
+            if (!immediate) delay(320L)
+            executeSearch(trimmed, myGen, instantLocal)
         }
     }
 
@@ -409,23 +791,47 @@ class EnwaveViewModel : ViewModel() {
         if (trimmed.isEmpty()) return
         _searchQuery.value = trimmed
         searchJob?.cancel()
+        searchGeneration++
+        val myGen = searchGeneration
+        val instantLocal = findLocalMatches(trimmed)
+        _searchResults.value = instantLocal
+        _searchError.value = null
+        _searching.value = true
         searchJob = viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 db.addSearchHistory(trimmed)
                 _searchHistory.value = db.listSearchHistory(10)
             }
-            executeSearch(trimmed)
+            executeSearch(trimmed, myGen, instantLocal)
         }
     }
 
-    private suspend fun executeSearch(query: String) {
-        _searching.value = true
+    private suspend fun executeSearch(query: String, expectedGen: Long, localPrefix: List<TrackItem>) {
         val offline = offlineRecords.value.map { it.track }
-        val results = withContext(Dispatchers.IO) {
-            api.searchAll(query, _settings.value.preferredQuality, offline)
+        try {
+            val remoteResults = withContext(Dispatchers.IO) {
+                api.searchAll(query, _settings.value.preferredQuality, offline)
+            }
+            if (expectedGen != searchGeneration) return
+            // Append network results below already-rendered local hits so touched rows never shift!
+            val seenIds = HashSet<String>(localPrefix.size + remoteResults.size)
+            val merged = mutableListOf<TrackItem>()
+            for (loc in localPrefix) {
+                if (seenIds.add(loc.id)) merged.add(loc)
+            }
+            for (rem in remoteResults) {
+                if (seenIds.add(rem.id)) merged.add(rem)
+            }
+            _searchResults.value = merged
+            _searchError.value = null
+        } catch (_: Throwable) {
+            if (expectedGen != searchGeneration) return
+            _searchError.value = "Koneksi pencarian gagal. Periksa jaringan lalu coba lagi."
+        } finally {
+            if (expectedGen == searchGeneration) {
+                _searching.value = false
+            }
         }
-        _searchResults.value = results
-        _searching.value = false
     }
 
     fun setSearchFilter(filter: SearchFilter) {
@@ -444,25 +850,63 @@ class EnwaveViewModel : ViewModel() {
     fun toggleFavorite(track: TrackItem) {
         viewModelScope.launch(Dispatchers.IO) {
             val added = db.toggleFavorite(track)
-            if (added) {
-                val vibe = com.enwave.music.data.RecommendationEngine.classifyTrackVibe(
-                    track.title, track.artist, track.category, track.durationMs
-                )
-                db.recordListeningSignal(
-                    track = track,
-                    vibe = vibe,
-                    playedMs = 0L,
-                    totalDurationMs = track.durationMs ?: 0L,
-                    isExplicitSkip = false,
-                    isLiked = true
-                )
-            }
+            val vibe = com.enwave.music.data.RecommendationEngine.classifyTrackVibe(
+                track.title, track.artist, track.category, track.durationMs
+            )
+            db.syncFavoriteTasteSignal(track = track, isFavorite = added, vibe = vibe)
             val favs = db.listFavorites()
             _favorites.value = favs
             _favoriteIds.value = favs.map { it.id }.toSet()
             app.wearSync.pushFullSyncNow()
             showToast(if (added) "Ditambahkan ke Lagu Disukai" else "Dihapus dari Lagu Disukai")
         }
+    }
+
+    fun submitSoftFeedback(track: TrackItem, kind: com.enwave.music.model.FeedbackKind) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val vibe = RecommendationEngine.classifyTrackVibe(
+                track.title, track.artist, track.category, track.durationMs
+            )
+            db.recordSoftFeedback(track, kind, vibe)
+        }
+        val msg = when (kind) {
+            com.enwave.music.model.FeedbackKind.LESS_LIKE_THIS -> "Akan mengurangi lagu serupa ${track.title}"
+            com.enwave.music.model.FeedbackKind.LESS_ARTIST -> "Akan mengurangi rekomendasi ${track.artist}"
+            com.enwave.music.model.FeedbackKind.REPLACE_ROW -> "Lagu diganti"
+            com.enwave.music.model.FeedbackKind.BLOCK_WORK -> "Tidak akan diputar lagi: ${track.title}"
+        }
+        showToast(msg)
+    }
+
+    fun blockTrackExplicitly(track: TrackItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.blockTrack(track)
+        }
+        val state = playbackState.value
+        state.queueEntries
+            .filter { it.track.id == track.id }
+            .forEach { entry ->
+                if (state.currentTrack?.id == track.id) {
+                    player.next()
+                } else {
+                    player.removeQueueEntry(entry.queueEntryId)
+                }
+            }
+        showToast(
+            msg = "Tidak akan diputar lagi: ${track.title}",
+            actionLabel = "Urungkan",
+            onAction = {
+                unblockTrackExplicitly(track.id)
+                dismissToast()
+            }
+        )
+    }
+
+    fun unblockTrackExplicitly(trackId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.unblockTrack(trackId)
+        }
+        showToast("Blokir lagu dibatalkan")
     }
 
     fun createPlaylist(name: String, initialTrack: TrackItem? = null) {
@@ -559,8 +1003,81 @@ class EnwaveViewModel : ViewModel() {
     }
 
     fun handoffToDevice(targetDeviceId: String) {
-        val pos = playbackState.value.positionMs
-        desktopSync.sendHandoff(targetDeviceId, pos)
-        showToast("Memindahkan pemutaran…")
+        if (desktopSync.sendHandoff(targetDeviceId, playbackState.value)) {
+            showToast("Menyiapkan perangkat tujuan…")
+        } else {
+            showToast("Periksa koneksi dan lagu yang sedang diputar.")
+        }
+    }
+
+    // --- B6: Bounded Temporary Cache, Library Backup JSON Export/Import & Retry ---
+
+    private fun buildTempCacheManager(): com.enwave.music.data.BoundedCacheManager {
+        val protected = buildSet {
+            add(java.io.File(app.filesDir, "enwave_offline"))
+            app.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?.let { add(it) }
+            add(java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "ENWave"))
+        }
+        return com.enwave.music.data.BoundedCacheManager(
+            cacheDir = app.cacheDir,
+            maxBytes = com.enwave.music.data.BoundedCacheManager.DEFAULT_MAX_CACHE_BYTES,
+            protectedDirs = protected
+        )
+    }
+
+    fun refreshTemporaryCacheSize() {
+        viewModelScope.launch(Dispatchers.IO) {
+            cachedPlaylistTracksForOfflineSearch = db.listAllPlaylistTracks(200)
+            val mgr = buildTempCacheManager()
+            mgr.trimToBudget()
+            _temporaryCacheBytes.value = mgr.currentSizeBytes()
+        }
+    }
+
+    fun clearTemporaryCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val mgr = buildTempCacheManager()
+            val freed = mgr.clearTemporaryCache()
+            db.clearCatalogCache()
+            api.clearCatalogCache()
+            _temporaryCacheBytes.value = mgr.currentSizeBytes()
+            val label = com.enwave.music.data.BoundedCacheManager.formatBytesShort(freed)
+            showToast("Cache sementara dibersihkan ($label). Unduhan offline tetap aman.")
+        }
+    }
+
+    fun exportLibraryBackupJson(onReady: (String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val json = db.exportLibraryJson()
+            withContext(Dispatchers.Main) {
+                onReady(json)
+                showToast("Cadangan pustaka JSON v1 disalin ke clipboard")
+            }
+        }
+    }
+
+    fun importLibraryBackupJson(rawJson: String, onDone: (String) -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = db.importLibraryJson(rawJson)
+            val msg = res.fold(
+                onSuccess = { sum ->
+                    refreshLocalData()
+                    _settings.value = db.loadSettings()
+                    _nowPlayingMode.value = db.loadNowPlayingMode()
+                    sum.formatHumanSummary()
+                },
+                onFailure = { err ->
+                    "Impor dibatalkan: ${err.message ?: "format tidak valid"}"
+                }
+            )
+            withContext(Dispatchers.Main) {
+                onDone(msg)
+                showToast(msg)
+            }
+        }
+    }
+
+    fun retryCurrentPlayback() {
+        player.retryCurrentTrack()
     }
 }

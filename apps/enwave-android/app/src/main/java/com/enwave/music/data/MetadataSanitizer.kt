@@ -1,5 +1,8 @@
 package com.enwave.music.data
 
+import com.enwave.music.model.RecordingKind
+import com.enwave.music.model.TrackItem
+import com.enwave.music.model.TrackSource
 import org.json.JSONObject
 
 object MetadataSanitizer {
@@ -14,9 +17,26 @@ object MetadataSanitizer {
         "snaptik - "
     )
 
-    private val BITRATE_TAGS = listOf(
-        "(128 kbps)", "[128 kbps]", "(128kbps)",
-        "(320 kbps)", "[320 kbps]", "(320kbps)"
+    private val BITRATE_TAG_REGEX = Regex("""\s*[\[(]\s*(?:64|96|128|160|192|256|320)\s*k(?:bps)?\s*[\])]""", RegexOption.IGNORE_CASE)
+
+    private val KNOWN_ARTISTS = setOf(
+        "fourtwnty", "hindia", "fiersa besari", "nadhif basalamah", "tulus",
+        "bernadya", "sal priadi", "pamungkas", "juicy luicy", "payung teduh",
+        "sheila on 7", "dewa 19", "mahalini", "lyodra", "tiara andini",
+        "rizky febian", "febi putri", "feby putri", "feast", "reality club",
+        "efek rumah kaca", "barasuara", "danilla", "ardhito pramono", "kunto aji",
+        "raisa", "isyana", "noah", "peterpan", "yovie", "kahitna", "float",
+        "budi doremi", "virgoun", "last child", "for revenge", "denny caknan",
+        "guyon waton", "ndarboy", "happy asmara", "ed sheeran", "adele",
+        "noah kahan", "taylor swift", "billie eilish", "coldplay", "bruno mars",
+        "the weeknd", "drake", "sza", "kendrick lamar", "lana del rey",
+        "arctic monkeys", "radiohead", "john mayer", "keshi", "niki", "rich brian"
+    )
+
+    private val VERSION_SUFFIX_WORDS = setOf(
+        "acoustic", "akustik", "live", "cover", "remix", "slowed", "reverb",
+        "sped", "speed", "remastered", "radio", "edit", "karaoke", "instrumental",
+        "unplugged", "stripped", "demo", "version", "versi", "official", "audio", "video"
     )
 
     private val LYRIC_NOISE_WORDS = setOf(
@@ -75,6 +95,49 @@ object MetadataSanitizer {
         return null
     }
 
+    fun splitWords(input: String): List<String> =
+        normalizeText(input).split(' ').filter { it.isNotEmpty() }
+
+    fun hasToken(words: List<String>, vararg targets: String): Boolean {
+        if (words.isEmpty()) return false
+        return targets.any { target -> words.any { it == target } }
+    }
+
+    fun hasPhrase(normalizedText: String, phrase: String): Boolean {
+        if (normalizedText.isEmpty() || phrase.isEmpty()) return false
+        return " $normalizedText ".contains(" $phrase ")
+    }
+
+    fun splitArtistCredits(artist: String): List<String> {
+        val cleaned = artist
+            .replace(" - Topic", "", ignoreCase = true)
+            .replace("- Topic", "", ignoreCase = true)
+            .replace("VEVO", "", ignoreCase = true)
+            .trim()
+        if (cleaned.isEmpty()) return emptyList()
+        return cleaned
+            .split(Regex("""(?i)\s*(?:feat\.?|ft\.?|&|,|;|/|\s+x\s+|\s+with\s+)\s*"""))
+            .map { normalizeText(it) }
+            .filter { it.isNotEmpty() }
+    }
+
+    fun extractPrimaryArtist(artist: String): String {
+        return splitArtistCredits(artist).firstOrNull() ?: normalizeText(artist)
+    }
+
+    fun isKnownArtist(candidate: String): Boolean {
+        val credits = splitArtistCredits(candidate)
+        if (credits.isEmpty()) return false
+        return credits.any { it in KNOWN_ARTISTS }
+    }
+
+    fun isGenericUploaderChannel(artist: String): Boolean {
+        val low = artist.trim().lowercase()
+        val words = splitWords(low)
+        return hasToken(words, "official", "channel", "records", "entertainment", "tv", "uploader", "reupload") ||
+            (hasToken(words, "music") && words.size <= 3)
+    }
+
     fun stripJunkTitlePrefixes(raw: String): String {
         var s = raw.trim()
         val lower = s.lowercase()
@@ -84,12 +147,7 @@ object MetadataSanitizer {
                 break
             }
         }
-        for (tag in BITRATE_TAGS) {
-            val idx = s.lowercase().indexOf(tag)
-            if (idx >= 0) {
-                s = (s.substring(0, idx) + s.substring(idx + tag.length)).trim()
-            }
-        }
+        s = BITRATE_TAG_REGEX.replace(s, " ").replace(Regex("\\s+"), " ").trim()
         return s
     }
 
@@ -128,17 +186,23 @@ object MetadataSanitizer {
     }
 
     fun sanitizeTrackTitleArtist(rawTitle: String, rawArtist: String): Pair<String, String> {
-        return sanitizeInner(rawTitle, rawArtist, isAudiusUploader = false)
+        return sanitizeTitleArtist(rawTitle, rawArtist, referenceArtist = null, isAudiusUploader = false)
     }
 
     fun sanitizeAudiusTitleArtist(rawTitle: String, rawUploader: String): Pair<String, String> {
-        return sanitizeInner(rawTitle, rawUploader, isAudiusUploader = true)
+        return sanitizeTitleArtist(rawTitle, rawUploader, referenceArtist = null, isAudiusUploader = true)
     }
 
-    private fun sanitizeInner(
+    /**
+     * Evaluates both "Artist - Title" and "Title - Artist" orders using trusted reference metadata,
+     * known artist catalog evidence, collaboration markers, and uploader trustworthiness.
+     * When evidence is weak, preserves the original title and artist untouched.
+     */
+    fun sanitizeTitleArtist(
         rawTitle: String,
         rawArtist: String,
-        isAudiusUploader: Boolean
+        referenceArtist: String? = null,
+        isAudiusUploader: Boolean = false
     ): Pair<String, String> {
         var title = stripJunkTitlePrefixes(rawTitle)
         var artist = rawArtist
@@ -146,46 +210,95 @@ object MetadataSanitizer {
             .replace("- Topic", "")
             .replace("VEVO", "")
             .trim()
+        val cleanRef = referenceArtist
+            ?.replace(" - Topic", "")
+            ?.replace("- Topic", "")
+            ?.replace("VEVO", "")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !isJunkArtistName(it) }
 
         val split = splitDashOnce(title)
         if (split != null) {
             val (l, r) = split
             val leftIsTrackNum = l.all { it.isDigit() || it == '.' }
             if (!leftIsTrackNum && l.isNotEmpty() && r.isNotEmpty() && l.length <= 45) {
-                val lowArtist = artist.lowercase()
-                val normA = normalizeText(artist)
                 val normL = normalizeText(l)
+                val normR = normalizeText(r.substringBefore('(').substringBefore('[').trim())
+                val normA = normalizeText(artist)
+                val normRef = cleanRef?.let { normalizeText(it) }
+                val primaryL = extractPrimaryArtist(l)
+                val primaryR = extractPrimaryArtist(r.substringBefore('(').substringBefore('[').trim())
+                val rLow = r.lowercase()
+                val lLow = l.lowercase()
+                val rHasFeat = rLow.contains("feat.") || rLow.contains("ft.")
+                val lHasFeat = lLow.contains("feat.") || lLow.contains("ft.")
+
+                // Score Hypothesis A (artist = left, title = right) vs Hypothesis B (title = left, artist = right)
+                var scoreArtistLeft = 0
+                var scoreArtistRight = 0
+
+                if (normRef != null) {
+                    val primaryRef = extractPrimaryArtist(cleanRef)
+                    if (normL == normRef || primaryL == primaryRef) scoreArtistLeft += 100
+                    if (normR == normRef || primaryR == primaryRef) scoreArtistRight += 100
+                }
+                if (!isJunkArtistName(artist) && !isGenericUploaderChannel(artist)) {
+                    val primaryA = extractPrimaryArtist(artist)
+                    if (normL == normA || primaryL == primaryA) scoreArtistLeft += 70
+                    if (normR == normA || primaryR == primaryA) scoreArtistRight += 70
+                }
+                if (rHasFeat && !lHasFeat) scoreArtistRight += 55
+                if (lHasFeat && !rHasFeat) scoreArtistLeft += 55
+
+                val leftKnown = isKnownArtist(l)
+                val rightKnown = isKnownArtist(r.substringBefore('(').substringBefore('[').trim())
+                if (leftKnown && !rightKnown) scoreArtistLeft += 45
+                if (rightKnown && !leftKnown) scoreArtistRight += 45
+
+                val rLooksLikeVersionTag = splitWords(r).let { rw ->
+                    rw.isNotEmpty() && rw.size <= 3 && rw.all { it in VERSION_SUFFIX_WORDS }
+                }
+                if (rLooksLikeVersionTag) {
+                    // e.g. "To The Bone - Acoustic" -> NOT an artist separator!
+                    scoreArtistLeft = -100
+                    scoreArtistRight = -100
+                }
+
                 val uploaderUnrelated = isAudiusUploader &&
                     normL.isNotEmpty() &&
                     !normA.contains(normL) &&
                     !normL.contains(normA)
-                val shouldExtract = isJunkArtistName(artist) ||
-                    uploaderUnrelated ||
-                    lowArtist.contains("official") ||
-                    lowArtist.contains("music") ||
-                    lowArtist.contains("channel") ||
-                    lowArtist.contains("records") ||
-                    lowArtist.contains("entertainment") ||
-                    normA == normL
-                if (shouldExtract) {
-                    val rLow = r.lowercase()
-                    val lLow = l.lowercase()
-                    if ((rLow.contains("feat.") || rLow.contains("ft.")) &&
-                        !lLow.contains("feat.") &&
-                        !lLow.contains("ft.")
-                    ) {
-                        title = l
-                        artist = r.substringBefore('(').substringBefore('[').trim()
-                    } else {
-                        artist = l
-                        title = r
+                val canExtractFallback = isJunkArtistName(artist) ||
+                    isGenericUploaderChannel(artist) ||
+                    uploaderUnrelated
+
+                when {
+                    scoreArtistRight > scoreArtistLeft && scoreArtistRight >= 40 -> {
+                        title = l.trim()
+                        artist = cleanRef?.takeIf { normR == normRef || primaryR == extractPrimaryArtist(cleanRef) }
+                            ?: r.substringBefore('(').substringBefore('[').trim()
                     }
+                    scoreArtistLeft > scoreArtistRight && scoreArtistLeft >= 40 -> {
+                        artist = cleanRef?.takeIf { normL == normRef || primaryL == extractPrimaryArtist(cleanRef) }
+                            ?: l.trim()
+                        title = r.trim()
+                    }
+                    canExtractFallback && !rLooksLikeVersionTag -> {
+                        if (rHasFeat && !lHasFeat) {
+                            title = l.trim()
+                            artist = r.substringBefore('(').substringBefore('[').trim()
+                        } else {
+                            artist = l.trim()
+                            title = r.trim()
+                        }
+                    }
+                    // Weak evidence and non-junk artist -> preserve original title/artist untouched!
                 }
             }
         }
 
         if (isJunkArtistName(artist)) {
-            artist = "Artis"
+            artist = cleanRef ?: "Artis"
         }
         return title to artist
     }
@@ -270,39 +383,164 @@ object MetadataSanitizer {
         return if (y in 2000..2100) y else null
     }
 
-    fun classifyTrackKind(
+    /**
+     * Explicit recording-kind classification separated from genre and region.
+     * Never infers a compilation from a single generic word like "set" or from duration alone.
+     */
+    fun classifyRecordingKind(
         title: String,
         artist: String,
         durationMs: Long?,
-        isPlaylist: Boolean = false
-    ): String {
-        if (isPlaylist) return "Playlist"
+        isPlaylist: Boolean = false,
+        isPreview: Boolean = false,
+        explicitCategory: String? = null
+    ): RecordingKind {
+        if (isPlaylist) return RecordingKind.PLAYLIST
+        if (isPreview) return RecordingKind.PREVIEW
+
+        val explicitNorm = normalizeText(explicitCategory.orEmpty())
+        when (explicitNorm) {
+            "playlist" -> return RecordingKind.PLAYLIST
+            "cuplikan 30 dtk", "preview" -> return RecordingKind.PREVIEW
+            "mix panjang", "long mix" -> return RecordingKind.LONG_MIX
+        }
+
         val titleLc = normalizeText(title)
         val artistLc = normalizeText(artist)
         val words = titleLc.split(' ').filter { it.isNotEmpty() }
         val artistWords = artistLc.split(' ').filter { it.isNotEmpty() }
 
-        if ((durationMs != null && durationMs >= 480_000L) ||
-            words.any { it in setOf("mix", "mashup", "megamix", "nonstop", "compilation", "set") }
-        ) {
-            return "Mix Panjang"
-        }
+        val hasExplicitCompilationWord = hasToken(
+            words,
+            "megamix", "nonstop", "compilation", "mashup", "kumpulan", "playlist", "mixtape"
+        ) || hasPhrase(titleLc, "1 jam") ||
+            hasPhrase(titleLc, "1 hour") ||
+            hasPhrase(titleLc, "non stop") ||
+            hasPhrase(titleLc, "full album") ||
+            (hasPhrase(titleLc, "dj set") && (durationMs == null || durationMs >= 480_000L)) ||
+            (hasPhrase(titleLc, "live set") && (durationMs == null || durationMs >= 480_000L))
 
-        if (words.any {
-                it in setOf(
-                    "remix", "dj", "jedag", "jedug", "breakbeat", "funkot",
-                    "koplo", "slowed", "reverb", "nightcore", "bootleg", "edit"
+        val hasLongMixTokenWithDuration = hasToken(words, "mix") &&
+            (
+                (durationMs != null && durationMs >= 480_000L) ||
+                    hasToken(words, "full", "hits", "viral", "terbaru", "2025", "2026")
                 )
-            } || "dj" in artistWords || titleLc.contains("speed up") || titleLc.contains("sped up")
+
+        if (hasExplicitCompilationWord || hasLongMixTokenWithDuration) {
+            return RecordingKind.LONG_MIX
+        }
+
+        if (explicitNorm == "remix dj" || explicitNorm == "remix" || explicitNorm == "dj") {
+            return RecordingKind.REMIX
+        }
+
+        if (hasToken(
+                words,
+                "remix", "remixed", "dj", "jedag", "jedug", "breakbeat", "funkot",
+                "koplo", "slowed", "reverb", "nightcore", "bootleg", "flip"
+            ) || hasToken(artistWords, "dj") ||
+            hasPhrase(titleLc, "speed up") ||
+            hasPhrase(titleLc, "sped up") ||
+            hasPhrase(titleLc, "full bass")
         ) {
-            return "Remix / DJ"
+            return RecordingKind.REMIX
         }
 
-        if (words.any { it in setOf("acoustic", "akustik", "live", "cover", "karaoke", "instrumental", "lirik") }) {
-            return "Cover / Versi"
+        if (hasToken(words, "cover", "karaoke")) {
+            return RecordingKind.COVER
+        }
+        if (hasToken(words, "live", "unplugged")) {
+            return RecordingKind.LIVE
+        }
+        if (hasToken(words, "acoustic", "akustik", "instrumental")) {
+            return RecordingKind.ACOUSTIC
         }
 
-        return "Original"
+        if (titleLc.isEmpty() && artistLc.isEmpty()) return RecordingKind.UNKNOWN
+        return RecordingKind.ORIGINAL
+    }
+
+    fun classifyTrackKind(
+        title: String,
+        artist: String,
+        durationMs: Long?,
+        isPlaylist: Boolean = false,
+        isPreview: Boolean = false,
+        explicitCategory: String? = null
+    ): String {
+        return classifyRecordingKind(
+            title = title,
+            artist = artist,
+            durationMs = durationMs,
+            isPlaylist = isPlaylist,
+            isPreview = isPreview,
+            explicitCategory = explicitCategory
+        ).displayLabel
+    }
+
+    /**
+     * Canonical work key linking alternate uploads, covers, acoustic versions, and bitrate tags
+     * of the same underlying song/composition.
+     */
+    fun computeWorkKey(title: String, artist: String): String {
+        val stripped = stripJunkTitlePrefixes(title).substringBefore('|').trim()
+        val coverOriginalArtist = extractCoverOriginalArtist(stripped)
+
+        // Remove parenthetical & bracketed tags (bitrate, official audio, acoustic, remix, live)
+        val noBrackets = StringBuilder(stripped.length)
+        var pDepth = 0
+        var bDepth = 0
+        for (ch in stripped) {
+            when (ch) {
+                '(' -> pDepth++
+                ')' -> pDepth = (pDepth - 1).coerceAtLeast(0)
+                '[' -> bDepth++
+                ']' -> bDepth = (bDepth - 1).coerceAtLeast(0)
+                else -> if (pDepth == 0 && bDepth == 0) noBrackets.append(ch)
+            }
+        }
+        var core = noBrackets.toString().trim()
+        // Strip trailing "- Acoustic", "- Live", "- Remix", "- Radio Edit" suffixes
+        val dash = splitDashOnce(core)
+        if (dash != null) {
+            val (l, r) = dash
+            val rWords = splitWords(r)
+            if (rWords.isNotEmpty() && rWords.all { it in VERSION_SUFFIX_WORDS }) {
+                core = l.trim()
+            }
+        }
+        val coreWords = splitWords(core).filter { it !in LYRIC_NOISE_WORDS }
+        val normTitle = (if (coreWords.isEmpty()) splitWords(core) else coreWords).joinToString(" ")
+        val primaryArtist = extractPrimaryArtist(coverOriginalArtist ?: artist)
+        return when {
+            normTitle.isEmpty() -> ""
+            primaryArtist.isEmpty() || primaryArtist == "artis" || primaryArtist == "unknown" -> normTitle
+            else -> "$normTitle::$primaryArtist"
+        }
+    }
+
+    /**
+     * Recording identity key combining cleaned title, primary artist, recording kind, and duration band.
+     * Keeps two distinct songs with the same title by different artists completely separate!
+     */
+    fun computeRecordingKey(track: TrackItem): String {
+        val (cleanTitle, _) = cleanTitleForLyrics(track.title, track.artist)
+        val normTitle = normalizeText(cleanTitle).ifEmpty { normalizeText(track.title) }
+        val primaryArtist = extractPrimaryArtist(track.artist)
+        val kind = if (track.recordingKind != RecordingKind.UNKNOWN) {
+            track.recordingKind
+        } else {
+            classifyRecordingKind(
+                title = track.title,
+                artist = track.artist,
+                durationMs = track.durationMs,
+                isPlaylist = track.streamUrl.startsWith("playlist:"),
+                isPreview = track.source == TrackSource.ITUNES_PREVIEW,
+                explicitCategory = track.category
+            )
+        }
+        val durationBucket = ((track.durationMs ?: 0L) / 10_000L)
+        return "$normTitle::$primaryArtist::${kind.wireValue}::$durationBucket"
     }
 
     fun pickHealthyAudiusArtwork(artworkObj: JSONObject?): String? {

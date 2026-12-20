@@ -7,14 +7,18 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import com.enwave.music.model.AppSettings
 import com.enwave.music.model.AudioQuality
+import com.enwave.music.model.BlockedTrackEntry
 import com.enwave.music.model.CatalogDetail
 import com.enwave.music.model.EqSettings
+import com.enwave.music.model.ListeningSessionResult
 import com.enwave.music.model.OfflineTrackRecord
 import com.enwave.music.model.PlayHistoryEntry
 import com.enwave.music.model.PlaylistDetail
 import com.enwave.music.model.PlaylistSummary
+import com.enwave.music.model.RecommendationMode
 import com.enwave.music.model.TasteProfile
 import com.enwave.music.model.TrackItem
+import com.enwave.music.player.ListeningSessionTracker
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -26,7 +30,81 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
 
     companion object {
         private const val DB_NAME = "enwave_native.db"
-        private const val DB_VERSION = 3
+        const val DB_VERSION = 5
+
+        val MIGRATION_3_TO_4_STATEMENTS: List<String> = listOf(
+            """
+            CREATE TABLE IF NOT EXISTS listening_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_id TEXT NOT NULL,
+                work_key TEXT,
+                artist_norm TEXT,
+                vibe TEXT,
+                origin TEXT NOT NULL,
+                active_played_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                end_reason TEXT NOT NULL,
+                ended_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS blocked_tracks (
+                track_id TEXT PRIMARY KEY,
+                work_key TEXT,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                blocked_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS source_failures (
+                track_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                failure_count INTEGER NOT NULL DEFAULT 1,
+                last_failed_at INTEGER NOT NULL,
+                cooldown_until INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            CREATE TABLE IF NOT EXISTS favorite_signal_state (
+                track_id TEXT PRIMARY KEY,
+                artist_norm TEXT,
+                vibe TEXT,
+                applied_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+
+        /**
+         * B6 incremental non-destructive migration v4 -> v5:
+         * 1) Rebuilds playlist_items WITHOUT UNIQUE(playlist_id, track_id) so intentional duplicate
+         *    entries in a playlist are preserved across edits and JSON export/import.
+         * 2) Adds evidence-based indexes for Recall, play_history, playlist_items, and catalog_cache LRU.
+         */
+        val MIGRATION_4_TO_5_STATEMENTS: List<String> = listOf(
+            """
+            CREATE TABLE IF NOT EXISTS playlist_items_v5 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                playlist_id TEXT NOT NULL,
+                track_id TEXT NOT NULL,
+                track_json TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                added_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+            """
+            INSERT INTO playlist_items_v5 (playlist_id, track_id, track_json, position, added_at)
+            SELECT playlist_id, track_id, track_json, position, added_at
+            FROM playlist_items
+            ORDER BY playlist_id ASC, position ASC, added_at ASC
+            """.trimIndent(),
+            "DROP TABLE IF EXISTS playlist_items",
+            "ALTER TABLE playlist_items_v5 RENAME TO playlist_items",
+            "CREATE INDEX IF NOT EXISTS idx_listening_sessions_ended_at ON listening_sessions(ended_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_play_history_last_played ON play_history(last_played_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_playlist_items_pl_pos ON playlist_items(playlist_id, position ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_catalog_cache_updated_at ON catalog_cache(updated_at ASC)"
+        )
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -57,8 +135,7 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                 track_id TEXT NOT NULL,
                 track_json TEXT NOT NULL,
                 position INTEGER NOT NULL,
-                added_at INTEGER NOT NULL,
-                UNIQUE(playlist_id, track_id)
+                added_at INTEGER NOT NULL
             )
             """.trimIndent()
         )
@@ -130,10 +207,33 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             )
             """.trimIndent()
         )
+        MIGRATION_3_TO_4_STATEMENTS.forEach { db.execSQL(it) }
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_listening_sessions_ended_at ON listening_sessions(ended_at DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_play_history_last_played ON play_history(last_played_at DESC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_playlist_items_pl_pos ON playlist_items(playlist_id, position ASC)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_catalog_cache_updated_at ON catalog_cache(updated_at ASC)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onCreate(db)
+        if (oldVersion < 3) {
+            onCreate(db)
+            return
+        }
+        // Incremental non-destructive migration v3 -> v4: preserves all existing tables and
+        // intentionally does NOT treat historical taste_signals penalties as explicit user blocks.
+        if (oldVersion < 4) {
+            MIGRATION_3_TO_4_STATEMENTS.forEach { db.execSQL(it) }
+        }
+        // Incremental non-destructive migration v4 -> v5: preserve intentional duplicate playlist entries + add indexes.
+        if (oldVersion < 5) {
+            db.beginTransaction()
+            try {
+                MIGRATION_4_TO_5_STATEMENTS.forEach { db.execSQL(it) }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
     }
 
     // --- Settings ---
@@ -165,22 +265,68 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
 
     @Synchronized
     fun loadSettings(): AppSettings {
+        val rawSec = getSetting("crossfade_sec", "").toIntOrNull()
+        val legacyCrossfade = getSetting("crossfade_enabled", "false") == "true"
+        val resolvedSec = (rawSec ?: if (legacyCrossfade) 3 else 0).coerceIn(0, 12)
         return AppSettings(
             deviceName = getSetting("device_name", "ENWave Android").ifBlank { "ENWave Android" },
             preferredQuality = AudioQuality.fromWire(getSetting("preferred_quality", "max")),
             desktopSyncUrl = getSetting("desktop_sync_url", ""),
             autoPlayEnabled = getSetting("auto_play_enabled", "true") != "false",
-            crossfadeEnabled = getSetting("crossfade_enabled", "false") == "true"
+            crossfadeEnabled = resolvedSec > 0,
+            crossfadeSec = resolvedSec,
+            volumeNormalizationEnabled = getSetting("volume_normalization_enabled", "false") == "true",
+            recommendationMode = RecommendationMode.fromWire(getSetting("recommendation_mode", "balanced")),
+            nowPlayingMode = com.enwave.music.model.NowPlayingMode.fromWire(getSetting("now_playing_mode", "classic"))
         )
     }
 
     @Synchronized
     fun saveSettings(settings: AppSettings) {
+        val clampedSec = settings.crossfadeSec.coerceIn(0, 12)
         setSetting("device_name", settings.deviceName.trim().ifBlank { "ENWave Android" })
         setSetting("preferred_quality", settings.preferredQuality.wireValue)
         setSetting("desktop_sync_url", settings.desktopSyncUrl.trim())
         setSetting("auto_play_enabled", settings.autoPlayEnabled.toString())
-        setSetting("crossfade_enabled", settings.crossfadeEnabled.toString())
+        setSetting("crossfade_enabled", (clampedSec > 0).toString())
+        setSetting("crossfade_sec", clampedSec.toString())
+        setSetting("volume_normalization_enabled", settings.volumeNormalizationEnabled.toString())
+        setSetting("recommendation_mode", settings.recommendationMode.wireValue)
+        setSetting("now_playing_mode", settings.nowPlayingMode.wireValue)
+    }
+
+    @Synchronized
+    fun loadEqSettingsForOutput(outputKey: String?): EqSettings {
+        val stableKey = outputKey?.trim()?.takeIf { it.isNotBlank() && it != "default" }
+        if (stableKey != null) {
+            val rawSpecific = getSetting("eq_settings_output_$stableKey", "")
+            if (rawSpecific.isNotBlank()) {
+                try {
+                    return EqSettings.fromJson(JSONObject(rawSpecific))
+                } catch (_: Throwable) {}
+            }
+        }
+        return loadEqSettings()
+    }
+
+    @Synchronized
+    fun saveEqSettingsForOutput(outputKey: String?, eq: EqSettings) {
+        val stableKey = outputKey?.trim()?.takeIf { it.isNotBlank() && it != "default" }
+        if (stableKey != null) {
+            setSetting("eq_settings_output_$stableKey", eq.toJson().toString())
+        } else {
+            saveEqSettings(eq)
+        }
+    }
+
+    @Synchronized
+    fun loadNowPlayingMode(): com.enwave.music.model.NowPlayingMode {
+        return com.enwave.music.model.NowPlayingMode.fromWire(getSetting("now_playing_mode", "classic"))
+    }
+
+    @Synchronized
+    fun saveNowPlayingMode(mode: com.enwave.music.model.NowPlayingMode) {
+        setSetting("now_playing_mode", mode.wireValue)
     }
 
     @Synchronized
@@ -232,7 +378,7 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         ).use { c ->
             while (c.moveToNext()) {
                 try {
-                    TrackItem.fromJson(JSONObject(c.getString(0)))?.let { out.add(it) }
+                    TrackItem.fromJson(JSONObject(c.getString(0)), allowEmptyStreamUrl = true)?.let { out.add(it) }
                 } catch (_: Throwable) {}
             }
         }
@@ -425,7 +571,7 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         ).use { c ->
             while (c.moveToNext()) {
                 try {
-                    TrackItem.fromJson(JSONObject(c.getString(0)))?.let { tracks.add(it) }
+                    TrackItem.fromJson(JSONObject(c.getString(0)), allowEmptyStreamUrl = true)?.let { tracks.add(it) }
                 } catch (_: Throwable) {}
             }
         }
@@ -449,20 +595,44 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             put("position", maxPos + 1)
             put("added_at", now)
         }
-        writableDatabase.insertWithOnConflict("playlist_items", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        writableDatabase.insert("playlist_items", null, cv)
         val pCv = ContentValues().apply { put("updated_at", now) }
         writableDatabase.update("playlists", pCv, "id = ?", arrayOf(playlistId))
     }
 
     @Synchronized
     fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
-        writableDatabase.delete(
-            "playlist_items",
-            "playlist_id = ? AND track_id = ?",
+        // Delete only the latest matching entry so intentional duplicates can be removed one by one
+        writableDatabase.execSQL(
+            """
+            DELETE FROM playlist_items
+            WHERE id = (
+                SELECT id FROM playlist_items
+                WHERE playlist_id = ? AND track_id = ?
+                ORDER BY position DESC, id DESC
+                LIMIT 1
+            )
+            """.trimIndent(),
             arrayOf(playlistId, trackId)
         )
         val pCv = ContentValues().apply { put("updated_at", System.currentTimeMillis()) }
         writableDatabase.update("playlists", pCv, "id = ?", arrayOf(playlistId))
+    }
+
+    @Synchronized
+    fun listAllPlaylistTracks(limit: Int = 200): List<TrackItem> {
+        val out = mutableListOf<TrackItem>()
+        readableDatabase.rawQuery(
+            "SELECT track_json FROM playlist_items ORDER BY added_at DESC LIMIT ?",
+            arrayOf(limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                try {
+                    TrackItem.fromJson(JSONObject(c.getString(0)), allowEmptyStreamUrl = true)?.let(out::add)
+                } catch (_: Throwable) {}
+            }
+        }
+        return out
     }
 
     // --- Offline Downloads ---
@@ -565,7 +735,7 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         }
     }
 
-    // --- Behavioral Taste Profile (YouTube Music-style local learning) ---
+    // --- Behavioral Taste Profile (Stage B1: monotonic sessions, idempotent likes, decay, separate cooldown/block) ---
 
     @Synchronized
     private fun upsertTasteSignal(
@@ -573,9 +743,9 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         entityType: String,
         deltaScore: Double,
         isPlay: Boolean = false,
-        isSkip: Boolean = false
+        isSkip: Boolean = false,
+        nowMs: Long = System.currentTimeMillis()
     ) {
-        val now = System.currentTimeMillis()
         var currentScore = 0.0
         var plays = 0
         var skips = 0
@@ -596,9 +766,209 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
             put("score", nextScore)
             put("play_count", plays + if (isPlay) 1 else 0)
             put("skip_count", skips + if (isSkip) 1 else 0)
-            put("updated_at", now)
+            put("updated_at", nowMs)
         }
         writableDatabase.insertWithOnConflict("taste_signals", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun isRecallRecordingEnabled(): Boolean =
+        getSetting("recall_recording_enabled", "true") != "false"
+
+    @Synchronized
+    fun setRecallRecordingEnabled(enabled: Boolean) {
+        setSetting("recall_recording_enabled", enabled.toString())
+    }
+
+    /**
+     * B4: Clears ONLY listening_sessions Recall data — NEVER touches favorites, playlists, or offline_tracks.
+     */
+    @Synchronized
+    fun clearRecallData(): Int {
+        return writableDatabase.delete("listening_sessions", null, null)
+    }
+
+    @Synchronized
+    fun loadRecallSummary(
+        window: RecallWindow,
+        nowMs: Long = System.currentTimeMillis()
+    ): RecallSummary {
+        val recordingEnabled = isRecallRecordingEnabled()
+        val metaById = HashMap<String, Pair<String, String>>()
+        for (sql in listOf(
+            "SELECT track_id, track_json FROM play_history",
+            "SELECT track_id, track_json FROM favorites",
+            "SELECT track_id, track_json FROM offline_tracks"
+        )) {
+            try {
+                readableDatabase.rawQuery(sql, null).use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0) ?: continue
+                        if (!metaById.containsKey(id)) {
+                            val raw = c.getString(1) ?: continue
+                            try {
+                                val tr = TrackItem.fromJson(JSONObject(raw))
+                                if (tr != null) metaById[id] = tr.title to tr.artist
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        val oldestLegacyMs: Long? = try {
+            readableDatabase.rawQuery("SELECT MIN(last_played_at) FROM play_history", null).use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0).takeIf { it > 0L } else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+
+        val rows = ArrayList<RecallSessionRow>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, track_id, work_key, artist_norm, vibe, active_played_ms, duration_ms, end_reason, ended_at
+            FROM listening_sessions
+            ORDER BY ended_at ASC
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                val trackId = c.getString(1).orEmpty()
+                val workKey = c.getString(2).orEmpty()
+                val artistNorm = c.getString(3).orEmpty()
+                val vibe = c.getString(4)
+                val activeMs = c.getLong(5).coerceAtLeast(0L)
+                val durMs = c.getLong(6).coerceAtLeast(0L)
+                val endReason = c.getString(7).orEmpty()
+                val endedAt = c.getLong(8)
+                val meta = metaById[trackId]
+                val title = meta?.first ?: workKey.substringAfter("::", trackId)
+                val artist = meta?.second ?: artistNorm.ifBlank { "Artis" }
+                rows.add(
+                    RecallSessionRow(
+                        id = id,
+                        trackId = trackId,
+                        workKey = workKey,
+                        title = title,
+                        artist = artist,
+                        artistNorm = artistNorm,
+                        genreRaw = vibe,
+                        activePlayedMs = activeMs,
+                        durationMs = durMs,
+                        endReason = endReason,
+                        endedAtEpochMs = endedAt
+                    )
+                )
+            }
+        }
+
+        return RecallEngine.aggregate(
+            rawRows = rows,
+            window = window,
+            nowEpochMs = nowMs,
+            recordingEnabled = recordingEnabled,
+            oldestLegacyHistoryMs = oldestLegacyMs
+        )
+    }
+
+    @Synchronized
+    fun recordListeningSession(
+        result: ListeningSessionResult,
+        vibe: TrackVibe,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (!isRecallRecordingEnabled()) return
+        val artistNorm = MetadataSanitizer.extractPrimaryArtist(result.track.artist)
+        val workKey = result.track.workKey?.takeIf { it.isNotBlank() }
+            ?: MetadataSanitizer.computeWorkKey(result.track.title, result.track.artist)
+        val cv = ContentValues().apply {
+            put("track_id", result.track.id)
+            put("work_key", workKey)
+            put("artist_norm", artistNorm)
+            put("vibe", vibe.name)
+            put("origin", result.origin.wireValue)
+            put("active_played_ms", result.activePlayedMs)
+            put("duration_ms", result.trackDurationMs)
+            put("end_reason", result.endReason.wireValue)
+            put("ended_at", nowMs)
+        }
+        writableDatabase.insert("listening_sessions", null, cv)
+
+        val delta = ListeningSessionTracker.evaluateSessionDeltas(result)
+        val artistKey = if (artistNorm.length >= 2) "artist:$artistNorm" else null
+        val vibeKey = "vibe:${vibe.name}"
+
+        if (delta.artistDelta != 0.0 && artistKey != null) {
+            upsertTasteSignal(
+                entityKey = artistKey,
+                entityType = "artist",
+                deltaScore = delta.artistDelta,
+                isPlay = delta.isSatisfiedPlay,
+                isSkip = delta.isQuickSkip,
+                nowMs = nowMs
+            )
+        }
+        if (delta.vibeDelta != 0.0) {
+            upsertTasteSignal(
+                entityKey = vibeKey,
+                entityType = "vibe",
+                deltaScore = delta.vibeDelta,
+                isPlay = delta.isSatisfiedPlay,
+                isSkip = delta.isQuickSkip,
+                nowMs = nowMs
+            )
+        }
+    }
+
+    /**
+     * Idempotent favorite taste update: liking repeatedly never doubles the bonus,
+     * and unliking reverses the exact bonus applied earlier.
+     */
+    @Synchronized
+    fun syncFavoriteTasteSignal(
+        track: TrackItem,
+        isFavorite: Boolean,
+        vibe: TrackVibe,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        var existingArtist: String? = null
+        var existingVibe: String? = null
+        var hasRow = false
+        readableDatabase.rawQuery(
+            "SELECT artist_norm, vibe FROM favorite_signal_state WHERE track_id = ? LIMIT 1",
+            arrayOf(track.id)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                hasRow = true
+                existingArtist = c.getString(0)
+                existingVibe = c.getString(1)
+            }
+        }
+        val artistNorm = MetadataSanitizer.extractPrimaryArtist(track.artist)
+        if (isFavorite) {
+            if (hasRow) return // Idempotent: never double-apply!
+            if (artistNorm.length >= 2) {
+                upsertTasteSignal("artist:$artistNorm", "artist", 3.0, nowMs = nowMs)
+            }
+            upsertTasteSignal("vibe:${vibe.name}", "vibe", 1.2, nowMs = nowMs)
+            val cv = ContentValues().apply {
+                put("track_id", track.id)
+                put("artist_norm", artistNorm)
+                put("vibe", vibe.name)
+                put("applied_at", nowMs)
+            }
+            writableDatabase.insertWithOnConflict("favorite_signal_state", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        } else if (hasRow) {
+            existingArtist?.takeIf { it.length >= 2 }?.let { a ->
+                upsertTasteSignal("artist:$a", "artist", -3.0, nowMs = nowMs)
+            }
+            existingVibe?.takeIf { it.isNotBlank() }?.let { v ->
+                upsertTasteSignal("vibe:$v", "vibe", -1.2, nowMs = nowMs)
+            }
+            writableDatabase.delete("favorite_signal_state", "track_id = ?", arrayOf(track.id))
+        }
     }
 
     @Synchronized
@@ -610,66 +980,346 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
         isExplicitSkip: Boolean,
         isLiked: Boolean = false
     ) {
-        val artistNorm = MetadataSanitizer.normalizeText(track.artist)
-        val artistKey = if (artistNorm.length >= 2) "artist:$artistNorm" else null
-        val vibeKey = "vibe:${vibe.name}"
-        val trackKey = "track:${track.id}"
+        if (isLiked) {
+            syncFavoriteTasteSignal(track, isFavorite = true, vibe = vibe)
+            return
+        }
+        val reason = if (isExplicitSkip) {
+            com.enwave.music.model.SessionEndReason.SKIPPED
+        } else {
+            com.enwave.music.model.SessionEndReason.COMPLETED
+        }
+        recordListeningSession(
+            ListeningSessionResult(
+                track = track,
+                origin = com.enwave.music.model.QueueOrigin.COLLECTION,
+                activePlayedMs = playedMs,
+                trackDurationMs = totalDurationMs,
+                endReason = reason,
+                startedAtMonotonicMs = 0L,
+                endedAtMonotonicMs = playedMs
+            ),
+            vibe = vibe
+        )
+    }
 
-        when {
-            isLiked -> {
-                artistKey?.let { upsertTasteSignal(it, "artist", 3.5, isPlay = false) }
-                upsertTasteSignal(vibeKey, "vibe", 1.5, isPlay = false)
-                upsertTasteSignal(trackKey, "track", 4.0, isPlay = false)
+    /**
+     * Technical network / stream failures use per-source cooldown and bounded retries.
+     * NEVER lowers artist or vibe taste scores!
+     */
+    @Synchronized
+    fun recordSourceFailure(
+        trackId: String,
+        source: String = "stream",
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (trackId.isBlank()) return
+        var prevCount = 0
+        readableDatabase.rawQuery(
+            "SELECT failure_count FROM source_failures WHERE track_id = ? LIMIT 1",
+            arrayOf(trackId)
+        ).use { c ->
+            if (c.moveToFirst()) prevCount = c.getInt(0)
+        }
+        val nextCount = (prevCount + 1).coerceAtMost(5)
+        val cooldownMs = ListeningSessionTracker.cooldownMsForFailureCount(nextCount)
+        val cv = ContentValues().apply {
+            put("track_id", trackId)
+            put("source", source)
+            put("failure_count", nextCount)
+            put("last_failed_at", nowMs)
+            put("cooldown_until", nowMs + cooldownMs)
+        }
+        writableDatabase.insertWithOnConflict("source_failures", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun recordDeadTrack(trackId: String, source: String = "stream") {
+        recordSourceFailure(trackId, source)
+    }
+
+    @Synchronized
+    fun recordSoftFeedback(
+        track: TrackItem,
+        kind: com.enwave.music.model.FeedbackKind,
+        vibe: TrackVibe,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        when (kind) {
+            com.enwave.music.model.FeedbackKind.REPLACE_ROW -> return
+            com.enwave.music.model.FeedbackKind.BLOCK_WORK -> {
+                blockTrack(track, nowMs)
+                return
             }
-            isExplicitSkip && playedMs < 20_000L && (totalDurationMs <= 0L || playedMs.toDouble() / totalDurationMs < 0.25) -> {
-                artistKey?.let { upsertTasteSignal(it, "artist", -2.2, isSkip = true) }
-                upsertTasteSignal(vibeKey, "vibe", -0.8, isSkip = true)
-                upsertTasteSignal(trackKey, "track", -5.0, isSkip = true)
+            com.enwave.music.model.FeedbackKind.LESS_LIKE_THIS -> {
+                val wk = track.workKey?.takeIf { it.isNotBlank() }
+                    ?: MetadataSanitizer.computeWorkKey(track.title, track.artist)
+                if (wk.isNotEmpty()) {
+                    upsertTasteSignal("soft_track:$wk", "soft_track", -3.5, false, true, nowMs)
+                }
+                upsertTasteSignal("vibe:${vibe.name}", "vibe", -0.8, false, true, nowMs)
             }
-            playedMs >= 20_000L && (totalDurationMs > 0L && playedMs.toDouble() / totalDurationMs >= 0.70) -> {
-                artistKey?.let { upsertTasteSignal(it, "artist", 2.2, isPlay = true) }
-                upsertTasteSignal(vibeKey, "vibe", 1.1, isPlay = true)
-                upsertTasteSignal(trackKey, "track", 1.5, isPlay = true)
-            }
-            playedMs >= 45_000L -> {
-                artistKey?.let { upsertTasteSignal(it, "artist", 1.0, isPlay = true) }
-                upsertTasteSignal(vibeKey, "vibe", 0.5, isPlay = true)
+            com.enwave.music.model.FeedbackKind.LESS_ARTIST -> {
+                val artistNorm = MetadataSanitizer.extractPrimaryArtist(track.artist)
+                if (artistNorm.isNotEmpty()) {
+                    upsertTasteSignal("soft_artist:$artistNorm", "soft_artist", -4.5, false, true, nowMs)
+                }
             }
         }
     }
 
     @Synchronized
-    fun recordDeadTrack(trackId: String) {
-        if (trackId.isBlank()) return
-        upsertTasteSignal("track:$trackId", "track", -12.0, isSkip = true)
+    fun loadExplorationSlotOffset(mode: RecommendationMode): Int {
+        val raw = getSetting("exploration_slot_offset_${mode.wireValue}", "0").toIntOrNull() ?: 0
+        return AdaptiveExplorationConfig.clampOffset(mode, raw)
     }
 
     @Synchronized
-    fun loadTasteProfile(): TasteProfile {
+    fun saveExplorationSlotOffset(mode: RecommendationMode, offset: Int) {
+        setSetting("exploration_slot_offset_${mode.wireValue}", AdaptiveExplorationConfig.clampOffset(mode, offset).toString())
+    }
+
+    @Synchronized
+    fun blockTrack(track: TrackItem, nowMs: Long = System.currentTimeMillis()) {
+        val workKey = track.workKey?.takeIf { it.isNotBlank() }
+            ?: MetadataSanitizer.computeWorkKey(track.title, track.artist)
+        val cv = ContentValues().apply {
+            put("track_id", track.id)
+            put("work_key", workKey)
+            put("title", track.title)
+            put("artist", track.artist)
+            put("blocked_at", nowMs)
+        }
+        writableDatabase.insertWithOnConflict("blocked_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun unblockTrack(trackId: String): Boolean {
+        return writableDatabase.delete("blocked_tracks", "track_id = ?", arrayOf(trackId)) > 0
+    }
+
+    @Synchronized
+    fun listBlockedTracks(): List<BlockedTrackEntry> {
+        val out = mutableListOf<BlockedTrackEntry>()
+        readableDatabase.rawQuery(
+            "SELECT track_id, work_key, title, artist, blocked_at FROM blocked_tracks ORDER BY blocked_at DESC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    BlockedTrackEntry(
+                        trackId = c.getString(0),
+                        workKey = c.getString(1),
+                        title = c.getString(2),
+                        artist = c.getString(3),
+                        blockedAt = c.getLong(4)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun saveOnboardingPreferences(artists: List<String>, genres: List<String>, dismissed: Boolean = true) {
+        setSetting("onboarding_artists", JSONArray(artists).toString())
+        setSetting("onboarding_genres", JSONArray(genres).toString())
+        setSetting("onboarding_dismissed", dismissed.toString())
+    }
+
+    @Synchronized
+    fun isOnboardingDismissed(): Boolean = getSetting("onboarding_dismissed", "false") == "true"
+
+    // --- A2: Persisted Playback Session ---
+
+    @Synchronized
+    fun savePlaybackSession(session: com.enwave.music.player.SavedPlaybackSession) {
+        setSetting("saved_playback_session_v1", session.toJsonString())
+    }
+
+    @Synchronized
+    fun loadPlaybackSession(): com.enwave.music.player.SavedPlaybackSession? {
+        val raw = getSetting("saved_playback_session_v1", "")
+        if (raw.isBlank()) return null
+        return com.enwave.music.player.SavedPlaybackSession.fromJsonString(raw)
+    }
+
+    @Synchronized
+    fun clearPlaybackSession() {
+        setSetting("saved_playback_session_v1", "")
+    }
+
+    private fun parseStringArraySetting(key: String): List<String> {
+        val raw = getSetting(key, "")
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optString(it, "").takeIf { s -> s.isNotBlank() } }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    @Synchronized
+    fun loadTasteProfile(nowMs: Long = System.currentTimeMillis()): TasteProfile {
         val artistScores = HashMap<String, Float>()
         val vibeScores = HashMap<String, Float>()
-        val penalizedTracks = HashSet<String>()
+        val softPenalizedWorkKeys = HashMap<String, Float>()
+        val softPenalizedArtists = HashMap<String, Float>()
+        val knownHeardArtists = HashSet<String>()
+        val explicitlyBlockedTrackIds = HashSet<String>()
+        val explicitlyBlockedWorkKeys = HashSet<String>()
+        val coolingDownTrackIds = HashSet<String>()
+        val recentAutoPlayArtists = mutableListOf<String>()
+        val recentAutoPlayWorkKeys = mutableListOf<String>()
+
         try {
             readableDatabase.rawQuery(
-                "SELECT entity_key, entity_type, score FROM taste_signals ORDER BY updated_at DESC LIMIT 300",
+                "SELECT entity_key, entity_type, score, play_count, updated_at FROM taste_signals ORDER BY updated_at DESC LIMIT 500",
                 null
             ).use { c ->
                 while (c.moveToNext()) {
                     val key = c.getString(0)
                     val type = c.getString(1)
-                    val score = c.getDouble(2).toFloat()
+                    val score = c.getDouble(2)
+                    val plays = c.getInt(3)
+                    val updatedAt = c.getLong(4)
+                    val decayed = ListeningSessionTracker.applyTimeDecay(score, updatedAt, nowMs)
                     when (type) {
-                        "artist" -> artistScores[key.removePrefix("artist:")] = score
-                        "vibe" -> vibeScores[key.removePrefix("vibe:")] = score
-                        "track" -> if (score <= -4.0f) penalizedTracks.add(key.removePrefix("track:"))
+                        "artist" -> {
+                            val a = key.removePrefix("artist:")
+                            artistScores[a] = decayed
+                            if (plays > 0 || score > 0.0) knownHeardArtists.add(a)
+                        }
+                        "vibe" -> vibeScores[key.removePrefix("vibe:")] = decayed
+                        "soft_track" -> {
+                            val sp = AdaptiveExplorationConfig.applySoftPenaltyDecay(score, updatedAt, nowMs)
+                            if (sp < -0.1f) softPenalizedWorkKeys[key.removePrefix("soft_track:")] = sp
+                        }
+                        "soft_artist" -> {
+                            val sp = AdaptiveExplorationConfig.applySoftPenaltyDecay(score, updatedAt, nowMs)
+                            if (sp < -0.1f) softPenalizedArtists[key.removePrefix("soft_artist:")] = sp
+                        }
+                        // Historical v3 track penalties are intentionally NOT promoted to explicit blocks!
                     }
                 }
             }
         } catch (_: Throwable) {}
+
+        try {
+            readableDatabase.rawQuery("SELECT track_id, work_key FROM blocked_tracks", null).use { c ->
+                while (c.moveToNext()) {
+                    explicitlyBlockedTrackIds.add(c.getString(0))
+                    c.getString(1)?.takeIf { it.isNotBlank() }?.let { explicitlyBlockedWorkKeys.add(it) }
+                }
+            }
+        } catch (_: Throwable) {}
+
+        try {
+            readableDatabase.rawQuery(
+                "SELECT track_id FROM source_failures WHERE cooldown_until > ?",
+                arrayOf(nowMs.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    coolingDownTrackIds.add(c.getString(0))
+                }
+            }
+        } catch (_: Throwable) {}
+
+        val rawSessions = mutableListOf<SessionRecordSample>()
+        try {
+            readableDatabase.rawQuery(
+                """
+                SELECT track_id, artist_norm, vibe, work_key, origin, active_played_ms, duration_ms, end_reason, ended_at
+                FROM listening_sessions
+                WHERE end_reason != 'failed'
+                ORDER BY ended_at DESC LIMIT 25
+                """.trimIndent(),
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val tid = c.getString(0) ?: ""
+                    val aNorm = c.getString(1) ?: ""
+                    val vibe = c.getString(2) ?: ""
+                    val wk = c.getString(3)
+                    val origin = com.enwave.music.model.QueueOrigin.fromWire(c.getString(4))
+                    val played = c.getLong(5)
+                    val dur = c.getLong(6)
+                    val reason = com.enwave.music.model.SessionEndReason.fromWire(c.getString(7))
+                    val endedAt = c.getLong(8)
+                    if (aNorm.isNotBlank() && played >= 20_000L) {
+                        knownHeardArtists.add(aNorm)
+                    }
+                    if (origin == com.enwave.music.model.QueueOrigin.AUTOPLAY) {
+                        if (aNorm.isNotBlank() && recentAutoPlayArtists.size < AdaptiveExplorationConfig.CROSS_BATCH_ARTIST_WINDOW) {
+                            recentAutoPlayArtists.add(aNorm)
+                        }
+                        if (!wk.isNullOrBlank() && recentAutoPlayWorkKeys.size < AdaptiveExplorationConfig.CROSS_BATCH_WORK_WINDOW) {
+                            recentAutoPlayWorkKeys.add(wk)
+                        }
+                    }
+                    rawSessions.add(
+                        SessionRecordSample(
+                            trackId = tid,
+                            artist = aNorm,
+                            vibe = vibe,
+                            workKey = wk,
+                            origin = origin,
+                            activePlayedMs = played,
+                            durationMs = dur,
+                            endReason = reason,
+                            endedAtMs = endedAt
+                        )
+                    )
+                }
+            }
+        } catch (_: Throwable) {}
+
+        val activeSession = RecommendationEngine.extractActiveSessionContext(rawSessions, nowMs)
+        val recMode = RecommendationMode.fromWire(getSetting("recommendation_mode", "balanced"))
+        val explorationOffset = loadExplorationSlotOffset(recMode)
+
+        var histCount = 0
+        try {
+            readableDatabase.rawQuery("SELECT COUNT(*) FROM play_history", null).use { c ->
+                if (c.moveToFirst()) histCount = c.getInt(0)
+            }
+            readableDatabase.rawQuery("SELECT track_json FROM play_history ORDER BY last_played_at DESC LIMIT 60", null).use { c ->
+                while (c.moveToNext()) {
+                    try {
+                        TrackItem.fromJson(JSONObject(c.getString(0)))?.let { tr ->
+                            val a = MetadataSanitizer.extractPrimaryArtist(tr.artist)
+                            if (a.length >= 2) knownHeardArtists.add(a)
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {}
+
+        val onboardingArtists = parseStringArraySetting("onboarding_artists")
+        val onboardingGenres = parseStringArraySetting("onboarding_genres")
+
         return TasteProfile(
             artistScores = artistScores,
             vibeScores = vibeScores,
-            penalizedTrackIds = penalizedTracks
+            penalizedTrackIds = emptySet(),
+            explicitlyBlockedTrackIds = explicitlyBlockedTrackIds,
+            explicitlyBlockedWorkKeys = explicitlyBlockedWorkKeys,
+            coolingDownTrackIds = coolingDownTrackIds,
+            recentSessionArtists = activeSession.artists,
+            recentSessionVibes = activeSession.vibes,
+            recentSessionWorkKeys = activeSession.workKeys,
+            recentSessionArtistWeights = activeSession.artistWeights,
+            recentSessionVibeWeights = activeSession.vibeWeights,
+            softPenalizedWorkKeys = softPenalizedWorkKeys,
+            softPenalizedArtists = softPenalizedArtists,
+            recentAutoPlayArtists = recentAutoPlayArtists.reversed(),
+            recentAutoPlayWorkKeys = recentAutoPlayWorkKeys,
+            explorationSlotOffset = explorationOffset,
+            knownHeardArtists = knownHeardArtists,
+            onboardingArtists = onboardingArtists,
+            onboardingGenres = onboardingGenres,
+            hasHistory = histCount > 0 || activeSession.artists.isNotEmpty() || artistScores.isNotEmpty()
         )
     }
 
@@ -694,7 +1344,183 @@ class EnwaveDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null
                 put("updated_at", System.currentTimeMillis())
             }
             writableDatabase.insertWithOnConflict("catalog_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            pruneCatalogCacheLru(maxEntries = 24)
         } catch (_: Throwable) {}
+    }
+
+    @Synchronized
+    fun pruneCatalogCacheLru(maxEntries: Int = 24) {
+        try {
+            writableDatabase.execSQL(
+                """
+                DELETE FROM catalog_cache
+                WHERE cache_key NOT IN (
+                    SELECT cache_key FROM catalog_cache ORDER BY updated_at DESC LIMIT ?
+                )
+                """.trimIndent(),
+                arrayOf(maxEntries.coerceAtLeast(1))
+            )
+        } catch (_: Throwable) {}
+    }
+
+    @Synchronized
+    fun clearCatalogCache() {
+        try {
+            writableDatabase.delete("catalog_cache", null, null)
+        } catch (_: Throwable) {}
+    }
+
+    // --- B6: Versioned JSON Library Export & Transactional Idempotent Import ---
+
+    @Synchronized
+    fun exportLibraryJson(): String {
+        val playlists = listPlaylists().mapNotNull { getPlaylistDetail(it.id) }
+        val favorites = listFavorites()
+        val settings = loadSettings()
+        return LibraryBackupCodec.encodeBackup(playlists, favorites, settings)
+    }
+
+    @Synchronized
+    fun importLibraryJson(rawJson: String): Result<LibraryImportSummary> {
+        val parsed = LibraryBackupCodec.parseAndValidate(rawJson).getOrElse { return Result.failure(it) }
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        var playlistsAdded = 0
+        var playlistsMerged = 0
+        var playlistEntriesAdded = 0
+        var favoritesAdded = 0
+        var duplicatesPreserved = 0
+        var prefsApplied = false
+
+        db.beginTransaction()
+        try {
+            // 1. Merge favorites without duplicating existing track_ids
+            for (fav in parsed.favorites) {
+                val exists = db.rawQuery(
+                    "SELECT 1 FROM favorites WHERE track_id = ? LIMIT 1",
+                    arrayOf(fav.id)
+                ).use { it.moveToFirst() }
+                if (!exists) {
+                    val cv = ContentValues().apply {
+                        put("track_id", fav.id)
+                        put("track_json", fav.toJson().toString())
+                        put("created_at", now)
+                    }
+                    db.insert("favorites", null, cv)
+                    favoritesAdded++
+                }
+            }
+
+            // 2. Merge playlists preserving intentional duplicates and guaranteeing double-import idempotency
+            for (pl in parsed.playlists) {
+                var targetId: String? = null
+                if (pl.id.isNotBlank()) {
+                    db.rawQuery("SELECT id FROM playlists WHERE id = ? LIMIT 1", arrayOf(pl.id)).use { c ->
+                        if (c.moveToFirst()) targetId = c.getString(0)
+                    }
+                }
+                if (targetId == null) {
+                    db.rawQuery(
+                        "SELECT id FROM playlists WHERE LOWER(TRIM(name)) = LOWER(?) LIMIT 1",
+                        arrayOf(pl.name.trim())
+                    ).use { c ->
+                        if (c.moveToFirst()) targetId = c.getString(0)
+                    }
+                }
+
+                val resolvedId = if (targetId != null) {
+                    playlistsMerged++
+                    targetId!!
+                } else {
+                    val newId = pl.id.ifBlank { "pl-" + UUID.randomUUID().toString().take(8) }
+                    val cv = ContentValues().apply {
+                        put("id", newId)
+                        put("name", pl.name.trim())
+                        put("created_at", now)
+                        put("updated_at", now)
+                    }
+                    db.insert("playlists", null, cv)
+                    playlistsAdded++
+                    newId
+                }
+
+                val existingIds = mutableListOf<String>()
+                var maxPos = 0
+                db.rawQuery(
+                    "SELECT track_id, position FROM playlist_items WHERE playlist_id = ? ORDER BY position ASC, id ASC",
+                    arrayOf(resolvedId)
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        existingIds.add(c.getString(0))
+                        val pos = c.getInt(1)
+                        if (pos > maxPos) maxPos = pos
+                    }
+                }
+
+                val (toAppend, dupsInPlaylist) = LibraryBackupCodec.computeEntriesToAppendForMerge(
+                    existingTrackIds = existingIds,
+                    incomingTracks = pl.tracks
+                )
+                duplicatesPreserved += dupsInPlaylist
+                for (tr in toAppend) {
+                    maxPos++
+                    val cv = ContentValues().apply {
+                        put("playlist_id", resolvedId)
+                        put("track_id", tr.id)
+                        put("track_json", tr.toJson().toString())
+                        put("position", maxPos)
+                        put("added_at", now)
+                    }
+                    db.insert("playlist_items", null, cv)
+                    playlistEntriesAdded++
+                }
+                val pCv = ContentValues().apply { put("updated_at", now) }
+                db.update("playlists", pCv, "id = ?", arrayOf(resolvedId))
+            }
+
+            // 3. Apply portable non-secret preferences inside the same transaction
+            val p = parsed.preferences
+            if (p.preferredQuality != null || p.recommendationMode != null || p.autoPlayEnabled != null ||
+                p.crossfadeSec != null || p.volumeNormalizationEnabled != null || p.nowPlayingMode != null
+            ) {
+                fun putKv(k: String, v: String) {
+                    val cv = ContentValues().apply {
+                        put("k", k)
+                        put("v", v)
+                    }
+                    db.insertWithOnConflict("kv_settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                }
+                p.preferredQuality?.let { putKv("preferred_quality", it.wireValue) }
+                p.recommendationMode?.let { putKv("recommendation_mode", it.wireValue) }
+                p.autoPlayEnabled?.let { putKv("auto_play_enabled", it.toString()) }
+                p.crossfadeSec?.let { sec ->
+                    val c = sec.coerceIn(0, 12)
+                    putKv("crossfade_sec", c.toString())
+                    putKv("crossfade_enabled", (c > 0).toString())
+                }
+                p.volumeNormalizationEnabled?.let { putKv("volume_normalization_enabled", it.toString()) }
+                p.nowPlayingMode?.let { putKv("now_playing_mode", it.wireValue) }
+                prefsApplied = true
+            }
+
+            db.setTransactionSuccessful()
+            return Result.success(
+                LibraryImportSummary(
+                    schemaVersion = parsed.schemaVersion,
+                    playlistsAdded = playlistsAdded,
+                    playlistsMerged = playlistsMerged,
+                    playlistEntriesAdded = playlistEntriesAdded,
+                    favoritesAdded = favoritesAdded,
+                    duplicatesPreserved = duplicatesPreserved,
+                    skippedInvalid = parsed.skippedInvalid,
+                    preferencesApplied = prefsApplied
+                )
+            )
+        } catch (t: Throwable) {
+            return Result.failure(t)
+        } finally {
+            db.endTransaction()
+        }
     }
 
     @Synchronized

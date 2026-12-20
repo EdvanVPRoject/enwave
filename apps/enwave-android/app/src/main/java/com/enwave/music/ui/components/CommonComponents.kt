@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -37,9 +40,12 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PersonOff
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueuePlayNext
+import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.ThumbDownOffAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -59,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -67,15 +74,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.enwave.music.ui.screens.NowPlayingLogic
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.enwave.music.R
@@ -122,7 +137,7 @@ fun TrackArtwork(
                 .fillMaxSize()
                 .background(
                     Brush.linearGradient(
-                        listOf(Color(0xFF0E2F20), Color(0xFF14141A))
+                        listOf(Color(0xFF1B1B1F), Color(0xFF0D0D10))
                     )
                 ),
             contentAlignment = Alignment.Center
@@ -215,16 +230,86 @@ fun TrackRow(
     onClick: () -> Unit,
     onFavoriteClick: () -> Unit,
     onMoreClick: () -> Unit,
+    onSwipeToQueue: (() -> Unit)? = null,
     trailingExtra: (@Composable () -> Unit)? = null
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .background(if (isCurrentTrack) EnwaveColors.Accent.copy(alpha = 0.08f) else Color.Transparent)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    var dragOffsetPx by remember(track.id) { mutableFloatStateOf(0f) }
+    val maxVisualOffsetPx = with(density) { 64.dp.toPx() }
+
+    val swipeModifier = if (onSwipeToQueue != null) {
+        Modifier.pointerInput(track.id, onSwipeToQueue) {
+            var totalDx = 0f
+            var startXFraction = 0.5f
+            detectHorizontalDragGestures(
+                onDragStart = { offset ->
+                    totalDx = 0f
+                    startXFraction = if (size.width > 0) offset.x / size.width.toFloat() else 0.5f
+                },
+                onHorizontalDrag = { _, dragAmount ->
+                    totalDx += dragAmount
+                    dragOffsetPx = totalDx.coerceIn(-maxVisualOffsetPx, maxVisualOffsetPx)
+                },
+                onDragCancel = {
+                    totalDx = 0f
+                    dragOffsetPx = 0f
+                },
+                onDragEnd = {
+                    val triggered = NowPlayingLogic.shouldTriggerTrackRowSwipeToQueue(
+                        dragDxPx = totalDx,
+                        dragDyPx = 0f,
+                        density = density.density,
+                        startXFraction = startXFraction
+                    )
+                    totalDx = 0f
+                    dragOffsetPx = 0f
+                    if (triggered) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSwipeToQueue()
+                    }
+                }
+            )
+        }
+    } else {
+        Modifier
+    }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        if (onSwipeToQueue != null && abs(dragOffsetPx) > 8f) {
+            Row(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(EnwaveColors.SurfaceElevated)
+                    .padding(horizontal = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = if (dragOffsetPx >= 0f) Arrangement.Start else Arrangement.End
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                    contentDescription = null,
+                    tint = EnwaveColors.TextPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Antrean",
+                    color = EnwaveColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(dragOffsetPx.roundToInt(), 0) }
+                .then(swipeModifier)
+                .clickable(onClick = onClick)
+                .background(if (isCurrentTrack) EnwaveColors.Accent.copy(alpha = 0.08f) else EnwaveColors.Background)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
         Box {
             TrackArtwork(url = track.artworkUrl, size = 50.dp, cornerRadius = 10.dp)
             if (isCurrentTrack) {
@@ -304,7 +389,7 @@ fun TrackRow(
 
         trailingExtra?.invoke()
 
-        IconButton(onClick = onFavoriteClick, modifier = Modifier.size(36.dp)) {
+        IconButton(onClick = onFavoriteClick, modifier = Modifier.size(48.dp)) {
             Icon(
                 imageVector = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                 contentDescription = "Suka",
@@ -312,13 +397,14 @@ fun TrackRow(
                 modifier = Modifier.size(20.dp)
             )
         }
-        IconButton(onClick = onMoreClick, modifier = Modifier.size(34.dp)) {
+        IconButton(onClick = onMoreClick, modifier = Modifier.size(48.dp)) {
             Icon(
                 imageVector = Icons.Rounded.MoreVert,
                 contentDescription = "Opsi",
                 tint = EnwaveColors.TextSecondary,
                 modifier = Modifier.size(20.dp)
             )
+        }
         }
     }
 }
@@ -368,14 +454,14 @@ fun MiniPlayerBar(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = subLine,
+                    text = listOfNotNull(state.playbackQuality, subLine).joinToString(" · "),
                     color = if (state.isPlaying && !activeLyric.isNullOrBlank()) EnwaveColors.Emerald else EnwaveColors.TextSecondary,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onToggleFavorite, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = onToggleFavorite, modifier = Modifier.size(48.dp)) {
                 Icon(
                     imageVector = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                     contentDescription = "Suka",
@@ -386,13 +472,13 @@ fun MiniPlayerBar(
             IconButton(
                 onClick = onPlayPause,
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(44.dp)
                     .clip(CircleShape)
                     .background(EnwaveColors.Accent)
             ) {
                 if (state.isBuffering) {
                     CircularProgressIndicator(
-                        color = Color.Black,
+                        color = EnwaveColors.OnAccent,
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(20.dp)
                     )
@@ -400,12 +486,12 @@ fun MiniPlayerBar(
                     Icon(
                         imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                         contentDescription = if (state.isPlaying) "Jeda" else "Putar",
-                        tint = Color.Black,
+                        tint = EnwaveColors.OnAccent,
                         modifier = Modifier.size(22.dp)
                     )
                 }
             }
-            IconButton(onClick = onNext, modifier = Modifier.size(38.dp)) {
+            IconButton(onClick = onNext, modifier = Modifier.size(48.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.SkipNext,
                     contentDescription = "Berikutnya",
@@ -436,7 +522,12 @@ fun TrackActionSheet(
     onAddToQueue: () -> Unit,
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
-    onDownloadOrDelete: () -> Unit
+    onDownloadOrDelete: () -> Unit,
+    onStartTrackRadio: (() -> Unit)? = null,
+    onStartArtistRadio: (() -> Unit)? = null,
+    onLessLikeThis: (() -> Unit)? = null,
+    onLessArtist: (() -> Unit)? = null,
+    onBlockTrack: (() -> Unit)? = null
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -465,6 +556,16 @@ fun TrackActionSheet(
             ActionSheetItem(Icons.AutoMirrored.Rounded.QueueMusic, "Tambah ke Antrean") {
                 onAddToQueue(); onDismiss()
             }
+            if (!track.isLive && onStartTrackRadio != null) {
+                ActionSheetItem(Icons.Rounded.Radio, "Radio Lagu") {
+                    onStartTrackRadio(); onDismiss()
+                }
+            }
+            if (!track.isLive && onStartArtistRadio != null) {
+                ActionSheetItem(Icons.Rounded.GraphicEq, "Radio Artis · ${track.artist}") {
+                    onStartArtistRadio(); onDismiss()
+                }
+            }
             ActionSheetItem(
                 if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                 if (isFavorite) "Hapus dari Lagu Disukai" else "Tambahkan ke Lagu Disukai",
@@ -482,6 +583,21 @@ fun TrackActionSheet(
             } else if (com.enwave.music.data.OfflineDownloadManager.isTrackDownloadable(track)) {
                 ActionSheetItem(Icons.Rounded.Download, "Unduh ke Download/ENWave", tint = EnwaveColors.Emerald) {
                     onDownloadOrDelete(); onDismiss()
+                }
+            }
+            if (onLessLikeThis != null && !track.isLive) {
+                ActionSheetItem(Icons.Rounded.ThumbDownOffAlt, "Kurangi lagu seperti ini", tint = EnwaveColors.TextSecondary) {
+                    onLessLikeThis(); onDismiss()
+                }
+            }
+            if (onLessArtist != null && !track.isLive) {
+                ActionSheetItem(Icons.Rounded.PersonOff, "Kurangi artis ini", tint = EnwaveColors.TextSecondary) {
+                    onLessArtist(); onDismiss()
+                }
+            }
+            if (onBlockTrack != null) {
+                ActionSheetItem(Icons.Rounded.Block, "Jangan putar lagi", tint = EnwaveColors.Rose) {
+                    onBlockTrack(); onDismiss()
                 }
             }
         }
@@ -547,7 +663,7 @@ fun PlaylistPickerDialog(
                                 onDismiss()
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = Color.Black)
+                        colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = EnwaveColors.OnAccent)
                     ) {
                         Text("Buat", fontWeight = FontWeight.Bold)
                     }
@@ -590,15 +706,22 @@ fun PlaylistPickerDialog(
 fun SettingsDialog(
     settings: AppSettings,
     remoteSync: RemoteSyncSnapshot,
+    temporaryCacheBytes: Long = 0L,
     onDismiss: () -> Unit,
     onSave: (AppSettings) -> Unit,
-    onHandoff: (String) -> Unit
+    onHandoff: (String) -> Unit,
+    onClearTemporaryCache: () -> Unit = {},
+    onExportLibraryJson: ((String) -> Unit) -> Unit = {},
+    onImportLibraryJson: (String, (String) -> Unit) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     var deviceName by remember(settings) { mutableStateOf(settings.deviceName) }
     var quality by remember(settings) { mutableStateOf(settings.preferredQuality) }
     var syncUrl by remember(settings) { mutableStateOf(settings.desktopSyncUrl) }
     var autoPlay by remember(settings) { mutableStateOf(settings.autoPlayEnabled) }
+    var showImportField by remember { mutableStateOf(false) }
+    var importJsonText by remember { mutableStateOf("") }
+    var backupStatusText by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -670,7 +793,7 @@ fun SettingsDialog(
                         Switch(
                             checked = autoPlay,
                             onCheckedChange = { autoPlay = it },
-                            colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = EnwaveColors.Accent)
+                            colors = SwitchDefaults.colors(checkedThumbColor = EnwaveColors.OnAccent, checkedTrackColor = EnwaveColors.Accent)
                         )
                     }
                 }
@@ -747,6 +870,116 @@ fun SettingsDialog(
                 }
 
                 item {
+                    // B6: Bounded Temporary Cache Controls (never deletes explicit offline downloads)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(EnwaveColors.Surface)
+                            .border(1.dp, EnwaveColors.Border, RoundedCornerShape(10.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Cache Sementara", color = EnwaveColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                Text(
+                                    "${com.enwave.music.data.BoundedCacheManager.formatBytesShort(temporaryCacheBytes)} • Unduhan offline tidak dihapus",
+                                    color = EnwaveColors.TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            TextButton(onClick = onClearTemporaryCache) {
+                                Text("Bersihkan", color = EnwaveColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    // B6: Versioned JSON Library Export & Transactional Import
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(EnwaveColors.Surface)
+                            .border(1.dp, EnwaveColors.Border, RoundedCornerShape(10.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Cadangan Pustaka (JSON v1)", color = EnwaveColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(
+                            "Ekspor playlist, favorit & preferensi tanpa token atau path lokal. Impor dijalankan transaksional.",
+                            color = EnwaveColors.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    onExportLibraryJson { json ->
+                                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("ENWave Library Backup v1", json))
+                                        backupStatusText = "JSON v1 disalin (${json.length} karakter)"
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, EnwaveColors.Border)
+                            ) {
+                                Text("Ekspor JSON", color = EnwaveColors.TextPrimary, fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { showImportField = !showImportField },
+                                modifier = Modifier.weight(1f),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, EnwaveColors.Border)
+                            ) {
+                                Text(if (showImportField) "Tutup Impor" else "Impor JSON", color = EnwaveColors.TextPrimary, fontSize = 12.sp)
+                            }
+                        }
+                        if (showImportField) {
+                            OutlinedTextField(
+                                value = importJsonText,
+                                onValueChange = { importJsonText = it },
+                                placeholder = { Text("Tempel JSON cadangan v1 di sini…", color = EnwaveColors.TextMuted, fontSize = 11.sp) },
+                                maxLines = 4,
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = EnwaveColors.Accent,
+                                    unfocusedBorderColor = EnwaveColors.Border,
+                                    focusedTextColor = EnwaveColors.TextPrimary,
+                                    unfocusedTextColor = EnwaveColors.TextPrimary
+                                )
+                            )
+                            Button(
+                                onClick = {
+                                    onImportLibraryJson(importJsonText) { status ->
+                                        backupStatusText = status
+                                        if (!status.startsWith("Impor dibatalkan")) {
+                                            importJsonText = ""
+                                            showImportField = false
+                                        }
+                                    }
+                                },
+                                enabled = importJsonText.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = EnwaveColors.OnAccent)
+                            ) {
+                                Text("Validasi & Gabungkan", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            }
+                        }
+                        backupStatusText?.let { msg ->
+                            Text(msg, color = EnwaveColors.TextSecondary, fontSize = 11.sp)
+                        }
+                    }
+                }
+
+                item {
                     OutlinedButton(
                         onClick = {
                             try {
@@ -779,7 +1012,7 @@ fun SettingsDialog(
                     )
                     onDismiss()
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = Color.Black)
+                colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = EnwaveColors.OnAccent)
             ) {
                 Text("Simpan", fontWeight = FontWeight.Bold)
             }

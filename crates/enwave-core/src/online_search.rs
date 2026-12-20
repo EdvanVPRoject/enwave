@@ -1,4 +1,4 @@
-use crate::models::{LyricsResult, TrackItem, TrackSource};
+use crate::models::{LyricsResult, RecordingKind, TrackItem, TrackRegion, TrackSource};
 use futures_util::future::join_all;
 use reqwest::Client;
 use serde_json::Value;
@@ -271,7 +271,9 @@ impl OnlineSearchService {
                             .or_else(|| snippet["thumbnails"]["high"]["url"].as_str())
                             .map(|s| s.to_string());
                         let release_year = extract_year(snippet["publishedAt"].as_str());
-                        let kind = classify_track_kind(&title, &artist, dur, false);
+                        let rec_kind = classify_recording_kind(&title, &artist, dur, false, false, None);
+                        let kind = rec_kind.display_label().to_string();
+                        let work_key = compute_work_key(&title, &artist);
                         Some(TrackItem {
                             id: format!("youtube:{video_id}"),
                             source: TrackSource::Youtube,
@@ -288,6 +290,13 @@ impl OnlineSearchService {
                             file_ext: None,
                             category: Some(kind),
                             release_year,
+                            raw_title: Some(raw_title),
+                            raw_uploader: Some(raw_channel),
+                            source_id: Some(video_id.to_string()),
+                            recording_kind: rec_kind,
+                            region: TrackRegion::Unknown,
+                            work_key: (!work_key.is_empty()).then_some(work_key),
+                            ..Default::default()
                         })
                     })
                     .collect()
@@ -648,6 +657,84 @@ fn split_dash_once(input: &str) -> Option<(&str, &str)> {
     None
 }
 
+const KNOWN_ARTISTS: &[&str] = &[
+    "fourtwnty", "hindia", "fiersa besari", "nadhif basalamah", "tulus",
+    "bernadya", "sal priadi", "pamungkas", "juicy luicy", "payung teduh",
+    "sheila on 7", "dewa 19", "mahalini", "lyodra", "tiara andini",
+    "rizky febian", "febi putri", "feby putri", "feast", "reality club",
+    "efek rumah kaca", "barasuara", "danilla", "ardhito pramono", "kunto aji",
+    "raisa", "isyana", "noah", "peterpan", "yovie", "kahitna", "float",
+    "budi doremi", "virgoun", "last child", "for revenge", "denny caknan",
+    "guyon waton", "ndarboy", "happy asmara", "ed sheeran", "adele",
+    "noah kahan", "taylor swift", "billie eilish", "coldplay", "bruno mars",
+    "the weeknd", "drake", "sza", "kendrick lamar", "lana del rey",
+    "arctic monkeys", "radiohead", "john mayer", "keshi", "niki", "rich brian",
+];
+
+const VERSION_SUFFIX_WORDS: &[&str] = &[
+    "acoustic", "akustik", "live", "cover", "remix", "slowed", "reverb",
+    "sped", "speed", "remastered", "radio", "edit", "karaoke", "instrumental",
+    "unplugged", "stripped", "demo", "version", "versi", "official", "audio", "video",
+];
+
+pub fn has_token(words: &[&str], targets: &[&str]) -> bool {
+    targets.iter().any(|t| words.iter().any(|w| w == t))
+}
+
+pub fn has_phrase(normalized_text: &str, phrase: &str) -> bool {
+    if normalized_text.is_empty() || phrase.is_empty() {
+        return false;
+    }
+    let h = format!(" {normalized_text} ");
+    let p = format!(" {phrase} ");
+    h.contains(&p)
+}
+
+pub fn split_artist_credits(artist: &str) -> Vec<String> {
+    let cleaned = artist
+        .replace(" - Topic", "")
+        .replace("- Topic", "")
+        .replace("VEVO", "")
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+    let mut normalized_sep = cleaned;
+    for sep in [
+        " feat. ", " Feat. ", " FEAT. ", " feat ", " Feat ", " ft. ", " Ft. ", " FT. ",
+        " ft ", " Ft ", " with ", " With ", " x ", " X ", "&", ",", ";", "/",
+    ] {
+        normalized_sep = normalized_sep.replace(sep, "|");
+    }
+    normalized_sep
+        .split('|')
+        .map(normalize_text)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn extract_primary_artist(artist: &str) -> String {
+    split_artist_credits(artist)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| normalize_text(artist))
+}
+
+pub fn is_known_artist(candidate: &str) -> bool {
+    let credits = split_artist_credits(candidate);
+    credits.iter().any(|c| KNOWN_ARTISTS.contains(&c.as_str()))
+}
+
+fn is_generic_uploader_channel(artist: &str) -> bool {
+    let norm = normalize_text(artist);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    has_token(
+        &words,
+        &["official", "channel", "records", "entertainment", "tv", "uploader", "reupload"],
+    ) || (has_token(&words, &["music"]) && words.len() <= 3)
+}
+
 fn strip_junk_title_prefixes(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     let lower = s.to_lowercase();
@@ -665,13 +752,19 @@ fn strip_junk_title_prefixes(raw: &str) -> String {
             break;
         }
     }
-    // Strip trailing bitrate clutter like "(128 kbps)", "[320kbps]"
-    for tag in ["(128 kbps)", "[128 kbps]", "(128kbps)", "(320 kbps)", "[320 kbps]", "(320kbps)"] {
-        if let Some(idx) = s.to_lowercase().find(tag) {
-            let mut rebuilt = String::new();
-            rebuilt.push_str(&s[..idx]);
-            rebuilt.push_str(&s[idx + tag.len()..]);
-            s = rebuilt.trim().to_string();
+    // Strip bitrate clutter like "(128 kbps)", "[320kbps]", "(192 kbps)", "[256k]"
+    for rate in ["64", "96", "128", "160", "192", "256", "320"] {
+        for suffix in [" kbps", "kbps", " k", "k"] {
+            for (open, close) in [('(', ')'), ('[', ']')] {
+                let tag = format!("{open}{rate}{suffix}{close}");
+                while let Some(idx) = s.to_lowercase().find(&tag) {
+                    let mut rebuilt = String::new();
+                    rebuilt.push_str(&s[..idx]);
+                    rebuilt.push(' ');
+                    rebuilt.push_str(&s[idx + tag.len()..]);
+                    s = rebuilt.split_whitespace().collect::<Vec<_>>().join(" ");
+                }
+            }
         }
     }
     s
@@ -701,16 +794,17 @@ pub fn is_junk_artist_name(artist: &str) -> bool {
 }
 
 pub fn sanitize_track_title_artist(raw_title: &str, raw_artist: &str) -> (String, String) {
-    sanitize_track_title_artist_inner(raw_title, raw_artist, false)
+    sanitize_title_artist_with_hint(raw_title, raw_artist, None, false)
 }
 
 pub fn sanitize_audius_title_artist(raw_title: &str, raw_uploader: &str) -> (String, String) {
-    sanitize_track_title_artist_inner(raw_title, raw_uploader, true)
+    sanitize_title_artist_with_hint(raw_title, raw_uploader, None, true)
 }
 
-fn sanitize_track_title_artist_inner(
+pub fn sanitize_title_artist_with_hint(
     raw_title: &str,
     raw_artist: &str,
+    reference_artist: Option<&str>,
     is_audius_uploader: bool,
 ) -> (String, String) {
     let mut title = strip_junk_title_prefixes(raw_title);
@@ -720,57 +814,140 @@ fn sanitize_track_title_artist_inner(
         .replace("VEVO", "")
         .trim()
         .to_string();
+    let clean_ref: Option<String> = reference_artist.and_then(|r| {
+        let cleaned = r
+            .replace(" - Topic", "")
+            .replace("- Topic", "")
+            .replace("VEVO", "")
+            .trim()
+            .to_string();
+        if cleaned.is_empty() || is_junk_artist_name(&cleaned) {
+            None
+        } else {
+            Some(cleaned)
+        }
+    });
 
     if let Some((left, right)) = split_dash_once(&title) {
         let l = left.trim();
         let r = right.trim();
         let left_is_track_num = l.chars().all(|c| c.is_ascii_digit() || c == '.');
         if !left_is_track_num && !l.is_empty() && !r.is_empty() && l.len() <= 45 {
-            let low_artist = artist.to_lowercase();
-            let norm_a = normalize_text(&artist);
+            let r_core = r
+                .split('(')
+                .next()
+                .unwrap_or(r)
+                .split('[')
+                .next()
+                .unwrap_or(r)
+                .trim();
             let norm_l = normalize_text(l);
+            let norm_r = normalize_text(r_core);
+            let norm_a = normalize_text(&artist);
+            let primary_l = extract_primary_artist(l);
+            let primary_r = extract_primary_artist(r_core);
+            let r_low = r.to_lowercase();
+            let l_low = l.to_lowercase();
+            let r_has_feat = r_low.contains("feat.") || r_low.contains("ft.");
+            let l_has_feat = l_low.contains("feat.") || l_low.contains("ft.");
+
+            let mut score_artist_left: i32 = 0;
+            let mut score_artist_right: i32 = 0;
+
+            if let Some(ref cr) = clean_ref {
+                let norm_ref = normalize_text(cr);
+                let primary_ref = extract_primary_artist(cr);
+                if norm_l == norm_ref || primary_l == primary_ref {
+                    score_artist_left += 100;
+                }
+                if norm_r == norm_ref || primary_r == primary_ref {
+                    score_artist_right += 100;
+                }
+            }
+            if !is_junk_artist_name(&artist) && !is_generic_uploader_channel(&artist) {
+                let primary_a = extract_primary_artist(&artist);
+                if norm_l == norm_a || primary_l == primary_a {
+                    score_artist_left += 70;
+                }
+                if norm_r == norm_a || primary_r == primary_a {
+                    score_artist_right += 70;
+                }
+            }
+            if r_has_feat && !l_has_feat {
+                score_artist_right += 55;
+            }
+            if l_has_feat && !r_has_feat {
+                score_artist_left += 55;
+            }
+
+            let left_known = is_known_artist(l);
+            let right_known = is_known_artist(r_core);
+            if left_known && !right_known {
+                score_artist_left += 45;
+            }
+            if right_known && !left_known {
+                score_artist_right += 45;
+            }
+
+            let r_words: Vec<&str> = norm_r.split_whitespace().collect();
+            let r_looks_like_version_tag = !r_words.is_empty()
+                && r_words.len() <= 3
+                && r_words.iter().all(|w| VERSION_SUFFIX_WORDS.contains(w));
+            if r_looks_like_version_tag {
+                score_artist_left = -100;
+                score_artist_right = -100;
+            }
+
             let uploader_unrelated = is_audius_uploader
                 && !norm_l.is_empty()
                 && !norm_a.contains(&norm_l)
                 && !norm_l.contains(&norm_a);
-            let should_extract = is_junk_artist_name(&artist)
-                || uploader_unrelated
-                || low_artist.contains("official")
-                || low_artist.contains("music")
-                || low_artist.contains("channel")
-                || low_artist.contains("records")
-                || low_artist.contains("entertainment")
-                || norm_a == norm_l;
-            if should_extract {
-                let r_low = r.to_lowercase();
-                let l_low = l.to_lowercase();
-                if (r_low.contains("feat.") || r_low.contains("ft."))
-                    && !l_low.contains("feat.")
-                    && !l_low.contains("ft.")
-                {
-                    // "Song Title - Artist feat. Guest (Official Audio)" format
+            let can_extract_fallback = is_junk_artist_name(&artist)
+                || is_generic_uploader_channel(&artist)
+                || uploader_unrelated;
+
+            if score_artist_right > score_artist_left && score_artist_right >= 40 {
+                let chosen_artist = clean_ref
+                    .as_ref()
+                    .filter(|cr| {
+                        let nr = normalize_text(cr);
+                        let pr = extract_primary_artist(cr);
+                        norm_r == nr || primary_r == pr
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| r_core.to_string());
+                title = l.to_string();
+                artist = chosen_artist;
+            } else if score_artist_left > score_artist_right && score_artist_left >= 40 {
+                let chosen_artist = clean_ref
+                    .as_ref()
+                    .filter(|cr| {
+                        let nr = normalize_text(cr);
+                        let pr = extract_primary_artist(cr);
+                        norm_l == nr || primary_l == pr
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| l.to_string());
+                artist = chosen_artist;
+                title = r.to_string();
+            } else if can_extract_fallback && !r_looks_like_version_tag {
+                if r_has_feat && !l_has_feat {
                     let new_title = l.to_string();
-                    let new_artist = r
-                        .split('(')
-                        .next()
-                        .unwrap_or(r)
-                        .split('[')
-                        .next()
-                        .unwrap_or(r)
-                        .trim()
-                        .to_string();
+                    let new_artist = r_core.to_string();
+                    title = new_title;
+                    artist = new_artist;
+                } else {
+                    let new_artist = l.to_string();
+                    let new_title = r.to_string();
                     artist = new_artist;
                     title = new_title;
-                } else {
-                    artist = l.to_string();
-                    title = r.to_string();
                 }
             }
         }
     }
 
     if is_junk_artist_name(&artist) {
-        artist = "Artis".to_string();
+        artist = clean_ref.unwrap_or_else(|| "Artis".to_string());
     }
     (title, artist)
 }
@@ -971,61 +1148,169 @@ pub fn parse_iso8601_duration_ms(iso: &str) -> Option<u64> {
     Some(total_secs * 1000)
 }
 
+pub fn classify_recording_kind(
+    title: &str,
+    artist: &str,
+    duration_ms: Option<u64>,
+    is_playlist: bool,
+    is_preview: bool,
+    explicit_category: Option<&str>,
+) -> RecordingKind {
+    if is_playlist {
+        return RecordingKind::Playlist;
+    }
+    if is_preview {
+        return RecordingKind::Preview;
+    }
+    let explicit_norm = normalize_text(explicit_category.unwrap_or(""));
+    match explicit_norm.as_str() {
+        "playlist" => return RecordingKind::Playlist,
+        "cuplikan 30 dtk" | "preview" => return RecordingKind::Preview,
+        "mix panjang" | "long mix" => return RecordingKind::LongMix,
+        _ => {}
+    }
+
+    let title_lc = normalize_text(title);
+    let artist_lc = normalize_text(artist);
+    let words: Vec<&str> = title_lc.split_whitespace().collect();
+    let artist_words: Vec<&str> = artist_lc.split_whitespace().collect();
+
+    let has_explicit_compilation = has_token(
+        &words,
+        &["megamix", "nonstop", "compilation", "mashup", "kumpulan", "playlist", "mixtape"],
+    ) || has_phrase(&title_lc, "1 jam")
+        || has_phrase(&title_lc, "1 hour")
+        || has_phrase(&title_lc, "non stop")
+        || has_phrase(&title_lc, "full album")
+        || (has_phrase(&title_lc, "dj set") && duration_ms.map_or(true, |d| d >= 480_000))
+        || (has_phrase(&title_lc, "live set") && duration_ms.map_or(true, |d| d >= 480_000));
+
+    let has_long_mix_token_with_dur = has_token(&words, &["mix"])
+        && (duration_ms.is_some_and(|d| d >= 480_000)
+            || has_token(&words, &["full", "hits", "viral", "terbaru", "2025", "2026"]));
+
+    if has_explicit_compilation || has_long_mix_token_with_dur {
+        return RecordingKind::LongMix;
+    }
+
+    if matches!(explicit_norm.as_str(), "remix dj" | "remix" | "dj") {
+        return RecordingKind::Remix;
+    }
+
+    if has_token(
+        &words,
+        &[
+            "remix", "remixed", "dj", "jedag", "jedug", "breakbeat", "funkot",
+            "koplo", "slowed", "reverb", "nightcore", "bootleg", "flip",
+        ],
+    ) || has_token(&artist_words, &["dj"])
+        || has_phrase(&title_lc, "speed up")
+        || has_phrase(&title_lc, "sped up")
+        || has_phrase(&title_lc, "full bass")
+    {
+        return RecordingKind::Remix;
+    }
+
+    if has_token(&words, &["cover", "karaoke"]) {
+        return RecordingKind::Cover;
+    }
+    if has_token(&words, &["live", "unplugged"]) {
+        return RecordingKind::Live;
+    }
+    if has_token(&words, &["acoustic", "akustik", "instrumental"]) {
+        return RecordingKind::Acoustic;
+    }
+
+    if title_lc.is_empty() && artist_lc.is_empty() {
+        return RecordingKind::Unknown;
+    }
+    RecordingKind::Original
+}
+
 pub fn classify_track_kind(
     title: &str,
     artist: &str,
     duration_ms: Option<u64>,
     is_playlist: bool,
 ) -> String {
-    if is_playlist {
-        return "Playlist".to_string();
-    }
-    let title_lc = normalize_text(title);
-    let artist_lc = normalize_text(artist);
-    let words: Vec<&str> = title_lc.split_whitespace().collect();
-    let artist_words: Vec<&str> = artist_lc.split_whitespace().collect();
+    classify_recording_kind(title, artist, duration_ms, is_playlist, false, None)
+        .display_label()
+        .to_string()
+}
 
-    if duration_ms.is_some_and(|d| d >= 480_000)
-        || words
-            .iter()
-            .any(|w| matches!(*w, "mix" | "mashup" | "megamix" | "nonstop" | "compilation" | "set"))
-    {
-        return "Mix Panjang".to_string();
-    }
+pub fn compute_work_key(title: &str, artist: &str) -> String {
+    let stripped = strip_junk_title_prefixes(title);
+    let before_pipe = stripped.split('|').next().unwrap_or(&stripped).trim();
+    let cover_orig_artist = extract_cover_original_artist(before_pipe);
 
-    if words.iter().any(|w| {
-        matches!(
-            *w,
-            "remix"
-                | "dj"
-                | "jedag"
-                | "jedug"
-                | "breakbeat"
-                | "funkot"
-                | "koplo"
-                | "slowed"
-                | "reverb"
-                | "nightcore"
-                | "bootleg"
-                | "edit"
+    let mut no_brackets = String::with_capacity(before_pipe.len());
+    let mut p_depth: i32 = 0;
+    let mut b_depth: i32 = 0;
+    for ch in before_pipe.chars() {
+        match ch {
+            '(' => p_depth += 1,
+            ')' => p_depth = (p_depth - 1).max(0),
+            '[' => b_depth += 1,
+            ']' => b_depth = (b_depth - 1).max(0),
+            _ if p_depth == 0 && b_depth == 0 => no_brackets.push(ch),
+            _ => {}
+        }
+    }
+    let mut core = no_brackets.trim().to_string();
+    if let Some((l, r)) = split_dash_once(&core) {
+        let r_norm = normalize_text(r);
+        let r_words: Vec<&str> = r_norm.split_whitespace().collect();
+        if !r_words.is_empty() && r_words.iter().all(|w| VERSION_SUFFIX_WORDS.contains(w)) {
+            core = l.trim().to_string();
+        }
+    }
+    const NOISE: &[&str] = &[
+        "official", "music", "video", "mv", "lyric", "lyrics", "lirik",
+        "terjemahan", "audio", "visualizer", "hd", "4k", "remastered",
+    ];
+    let norm_core = normalize_text(&core);
+    let all_words: Vec<&str> = norm_core.split_whitespace().collect();
+    let kept: Vec<&str> = all_words
+        .iter()
+        .copied()
+        .filter(|w| !NOISE.contains(w))
+        .collect();
+    let norm_title = if kept.is_empty() {
+        all_words.join(" ")
+    } else {
+        kept.join(" ")
+    };
+    let primary_artist = extract_primary_artist(cover_orig_artist.as_deref().unwrap_or(artist));
+    if norm_title.is_empty() {
+        String::new()
+    } else if primary_artist.is_empty() || primary_artist == "artis" || primary_artist == "unknown" {
+        norm_title
+    } else {
+        format!("{norm_title}::{primary_artist}")
+    }
+}
+
+pub fn compute_recording_key(track: &TrackItem) -> String {
+    let (clean_t, _) = clean_title_for_lyrics(&track.title, &track.artist);
+    let mut norm_title = normalize_text(&clean_t);
+    if norm_title.is_empty() {
+        norm_title = normalize_text(&track.title);
+    }
+    let primary_artist = extract_primary_artist(&track.artist);
+    let kind = if track.recording_kind != RecordingKind::Unknown {
+        track.recording_kind
+    } else {
+        classify_recording_kind(
+            &track.title,
+            &track.artist,
+            track.duration_ms,
+            track.stream_url.starts_with("playlist:"),
+            track.source == TrackSource::ItunesPreview,
+            track.category.as_deref(),
         )
-    }) || artist_words.contains(&"dj")
-        || title_lc.contains("speed up")
-        || title_lc.contains("sped up")
-    {
-        return "Remix / DJ".to_string();
-    }
-
-    if words.iter().any(|w| {
-        matches!(
-            *w,
-            "acoustic" | "akustik" | "live" | "cover" | "karaoke" | "instrumental" | "lirik"
-        )
-    }) {
-        return "Cover / Versi".to_string();
-    }
-
-    "Original".to_string()
+    };
+    let dur_bucket = track.duration_ms.unwrap_or(0) / 10_000;
+    format!("{norm_title}::{primary_artist}::{kind:?}::{dur_bucket}")
 }
 
 fn contains_word(haystack_words: &[&str], token: &str) -> bool {
@@ -1169,16 +1454,44 @@ pub fn score_track_relevance_with_quality(
             score += 100;
         }
 
-        // YouTube Music style: Original song on top, Remix/Cover/Mix below it
-        let kind = track.category.as_deref().unwrap_or("Original");
-        score += match kind {
-            "Original" => 125,
-            "Cover / Versi" => 55,
-            "Remix / DJ" => 35,
-            "Mix Panjang" => 15,
-            "Playlist" => 20,
-            _ => 0,
+        // Explicit version searches (cover/live/acoustic/remix) surface the requested version first
+        let tok_refs: Vec<&str> = tokens.iter().map(|s| s.as_str()).collect();
+        let wants_cover = has_token(&tok_refs, &["cover", "karaoke"]);
+        let wants_live = has_token(&tok_refs, &["live", "unplugged"]);
+        let wants_acoustic = has_token(&tok_refs, &["acoustic", "akustik"]);
+        let wants_remix = has_token(&tok_refs, &["remix", "dj", "slowed", "reverb", "koplo"]);
+        let track_kind = if track.recording_kind != RecordingKind::Unknown {
+            track.recording_kind
+        } else {
+            classify_recording_kind(
+                &track.title,
+                &track.artist,
+                track.duration_ms,
+                track.stream_url.starts_with("playlist:"),
+                track.source == TrackSource::ItunesPreview,
+                track.category.as_deref(),
+            )
         };
+        if wants_cover && track_kind == RecordingKind::Cover {
+            score += 145;
+        } else if wants_live && track_kind == RecordingKind::Live {
+            score += 145;
+        } else if wants_acoustic && track_kind == RecordingKind::Acoustic {
+            score += 145;
+        } else if wants_remix && track_kind == RecordingKind::Remix {
+            score += 145;
+        } else {
+            let kind = track.category.as_deref().unwrap_or("Original");
+            score += match kind {
+                "Original" => 125,
+                "Cover / Versi" => 55,
+                "Remix / DJ" => 35,
+                "Mix Panjang" => 15,
+                "Playlist" => 20,
+                "Cuplikan 30 dtk" => -20,
+                _ => 0,
+            };
+        }
 
         let is_flac_file = track.file_ext.as_deref() == Some("flac")
             || track.format_label.to_lowercase().contains("flac");
@@ -1238,19 +1551,47 @@ pub fn rank_and_filter_tracks_with_quality(
     tracks: Vec<TrackItem>,
     preferred_quality: &str,
 ) -> Vec<TrackItem> {
-    let mut scored: Vec<(i32, TrackItem)> = dedup_tracks(tracks)
+    let normalized: Vec<TrackItem> = tracks
+        .into_iter()
+        .map(|mut t| {
+            if t.source == TrackSource::ItunesPreview {
+                t.category = Some("Cuplikan 30 dtk".to_string());
+                t.format_label = "Cuplikan 30 dtk".to_string();
+                t.recording_kind = RecordingKind::Preview;
+            }
+            t
+        })
+        .collect();
+    let mut scored: Vec<(i32, TrackItem)> = normalized
         .into_iter()
         .filter_map(|t| {
             score_track_relevance_with_quality(query, &t, preferred_quality).map(|s| (s, t))
         })
         .collect();
-    // Full-length tracks ALWAYS rank above 30-second iTunes previews!
+    // Full-length tracks ALWAYS rank above 30-second previews!
     scored.sort_by(|a, b| {
-        let a_full = a.1.source != TrackSource::ItunesPreview;
-        let b_full = b.1.source != TrackSource::ItunesPreview;
+        let a_full = a.1.source != TrackSource::ItunesPreview && a.1.recording_kind != RecordingKind::Preview;
+        let b_full = b.1.source != TrackSource::ItunesPreview && b.1.recording_kind != RecordingKind::Preview;
         b_full.cmp(&a_full).then_with(|| b.0.cmp(&a.0))
     });
-    scored.into_iter().map(|(_, t)| t).take(30).collect()
+    // Group duplicate uploads within each source AFTER relevance filtering
+    let mut grouped: Vec<TrackItem> = Vec::new();
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+    for (_, t) in scored {
+        let rec_key = format!("{}::{:?}", compute_recording_key(&t), t.source);
+        if let Some(&idx) = key_to_idx.get(&rec_key) {
+            if grouped[idx].id != t.id && !grouped[idx].alternate_source_ids.contains(&t.id) {
+                grouped[idx].alternate_source_ids.push(t.id);
+            }
+        } else {
+            key_to_idx.insert(rec_key, grouped.len());
+            grouped.push(t);
+            if grouped.len() >= 30 {
+                break;
+            }
+        }
+    }
+    grouped
 }
 
 fn pick_healthy_audius_artwork(artwork_obj: &Value) -> Option<String> {
@@ -1415,15 +1756,17 @@ pub fn parse_audius_response(json: &Value, host: &str) -> Vec<TrackItem> {
                             .as_str()
                             .or_else(|| t["created_at"].as_str()),
                     );
-                    let kind = classify_track_kind(&title, &artist, duration_ms, false);
-                    let format_label = if kind == "Mix Panjang" {
-                        "320 kbps · Mix".to_string()
+                    let rec_kind = classify_recording_kind(&title, &artist, duration_ms, false, false, None);
+                    let kind = rec_kind.display_label().to_string();
+                    let work_key = compute_work_key(&title, &artist);
+                    let format_label = if rec_kind == RecordingKind::LongMix {
+                        "Audius · Mix".to_string()
                     } else if is_verified {
-                        "320 kbps · Studio".to_string()
+                        "Audius · Terverifikasi".to_string()
                     } else if is_downloadable {
-                        "320 kbps · Unduh".to_string()
+                        "Audius · Unduh".to_string()
                     } else {
-                        "320 kbps".to_string()
+                        "Streaming".to_string()
                     };
 
                     Some((
@@ -1444,6 +1787,14 @@ pub fn parse_audius_response(json: &Value, host: &str) -> Vec<TrackItem> {
                             file_ext: Some("mp3".to_string()),
                             category: Some(kind),
                             release_year,
+                            raw_title: Some(raw_title.to_string()),
+                            raw_uploader: Some(raw_artist.to_string()),
+                            source_id: Some(id.to_string()),
+                            recording_kind: rec_kind,
+                            region: TrackRegion::Unknown,
+                            work_key: (!work_key.is_empty()).then_some(work_key),
+                            credibility_score: Some(q_score),
+                            ..Default::default()
                         },
                     ))
                 })
@@ -1520,12 +1871,14 @@ pub fn parse_archive_metadata(
             .as_str()
             .and_then(|s| s.parse::<f64>().ok())
             .map(|secs| (secs * 1000.0) as u64);
-        let kind = classify_track_kind(&title, &artist, duration_ms, false);
+        let rec_kind = classify_recording_kind(&title, &artist, duration_ms, false, false, None);
+        let kind = rec_kind.display_label().to_string();
+        let work_key = compute_work_key(&title, &artist);
 
         candidates.push(TrackItem {
             id: format!("archive:{identifier}/{name}"),
             source: TrackSource::ArchiveFlac,
-            title,
+            title: title.clone(),
             artist: artist.clone(),
             album: Some(album.clone()),
             artwork_url: artwork_url.clone(),
@@ -1534,6 +1887,8 @@ pub fn parse_archive_metadata(
             can_download: true,
             format_label: if is_flac {
                 "FLAC Lossless".to_string()
+            } else if let Some(b) = bitrate_kbps {
+                format!("MP3 {b} kbps")
             } else {
                 "Archive MP3".to_string()
             },
@@ -1542,6 +1897,15 @@ pub fn parse_archive_metadata(
             file_ext: Some(ext.to_string()),
             category: Some(kind),
             release_year,
+            raw_title: Some(title),
+            raw_uploader: Some(artist.clone()),
+            source_id: Some(format!("{identifier}/{name}")),
+            recording_kind: rec_kind,
+            region: TrackRegion::Unknown,
+            work_key: (!work_key.is_empty()).then_some(work_key),
+            verified_bitrate_kbps: bitrate_kbps,
+            verified_codec: Some(if is_flac { "FLAC".to_string() } else { "MP3".to_string() }),
+            ..Default::default()
         });
     }
 
@@ -1580,24 +1944,31 @@ pub fn parse_itunes_response(json: &Value) -> Vec<TrackItem> {
                         .as_str()
                         .map(|u| u.replace("100x100bb", "600x600bb"));
                     let release_year = extract_year(t["releaseDate"].as_str());
-                    let kind = classify_track_kind(&title, &artist, Some(30_000), false);
+                    let work_key = compute_work_key(&title, &artist);
 
                     Some(TrackItem {
                         id: format!("itunes:{track_id}"),
                         source: TrackSource::ItunesPreview,
-                        title,
-                        artist,
+                        title: title.clone(),
+                        artist: artist.clone(),
                         album,
                         artwork_url: artwork,
                         stream_url: preview_url,
                         download_url: None,
                         can_download: false,
-                        format_label: "Preview 30s • AAC Resmi".to_string(),
+                        format_label: "Cuplikan 30 dtk".to_string(),
                         duration_ms: Some(30_000),
                         is_live: false,
                         file_ext: Some("m4a".to_string()),
-                        category: Some(kind),
+                        category: Some("Cuplikan 30 dtk".to_string()),
                         release_year,
+                        raw_title: Some(title),
+                        raw_uploader: Some(artist),
+                        source_id: Some(track_id.to_string()),
+                        recording_kind: RecordingKind::Preview,
+                        region: TrackRegion::Unknown,
+                        work_key: (!work_key.is_empty()).then_some(work_key),
+                        ..Default::default()
                     })
                 })
                 .collect()
@@ -1651,6 +2022,10 @@ pub fn parse_radio_stations(json: &Value) -> Vec<TrackItem> {
                         file_ext: None,
                         category: Some("Live Radio".to_string()),
                         release_year: None,
+                        source_id: Some(uuid.to_string()),
+                        verified_bitrate_kbps: (bitrate > 0).then_some(bitrate as u32),
+                        verified_codec: Some(codec),
+                        ..Default::default()
                     })
                 })
                 .collect()
@@ -1691,7 +2066,9 @@ pub fn parse_youtube_search(json: &Value) -> Vec<TrackItem> {
                     let release_year = extract_year(snippet["publishedAt"].as_str());
 
                     if let Some(video_id) = item["id"]["videoId"].as_str() {
-                        let kind = classify_track_kind(&title, &channel, None, false);
+                        let rec_kind = classify_recording_kind(&title, &channel, None, false, false, None);
+                        let kind = rec_kind.display_label().to_string();
+                        let work_key = compute_work_key(&title, &channel);
                         Some(TrackItem {
                             id: format!("youtube:{video_id}"),
                             source: TrackSource::Youtube,
@@ -1702,12 +2079,18 @@ pub fn parse_youtube_search(json: &Value) -> Vec<TrackItem> {
                             stream_url: video_id.to_string(),
                             download_url: None,
                             can_download: false,
-                            format_label: "YouTube Official".to_string(),
+                            format_label: "YouTube".to_string(),
                             duration_ms: None,
                             is_live: false,
                             file_ext: None,
                             category: Some(kind),
                             release_year,
+                            raw_title: Some(raw_title),
+                            raw_uploader: Some(raw_channel),
+                            source_id: Some(video_id.to_string()),
+                            recording_kind: rec_kind,
+                            work_key: (!work_key.is_empty()).then_some(work_key),
+                            ..Default::default()
                         })
                     } else if let Some(playlist_id) = item["id"]["playlistId"].as_str() {
                         Some(TrackItem {
@@ -1726,6 +2109,11 @@ pub fn parse_youtube_search(json: &Value) -> Vec<TrackItem> {
                             file_ext: None,
                             category: Some("Playlist".to_string()),
                             release_year,
+                            raw_title: Some(raw_title),
+                            raw_uploader: Some(raw_channel),
+                            source_id: Some(playlist_id.to_string()),
+                            recording_kind: RecordingKind::Playlist,
+                            ..Default::default()
                         })
                     } else {
                         None
@@ -2017,6 +2405,7 @@ mod tests {
             file_ext: None,
             category: Some(classify_track_kind("MANGU", "DJ MANGUSKI", Some(30_000), false)),
             release_year: Some(2025),
+            ..Default::default()
         };
         let original = TrackItem {
             id: "2".into(),
@@ -2034,6 +2423,7 @@ mod tests {
             file_ext: None,
             category: Some(classify_track_kind("Mangu", "fourtwnty", Some(262_000), false)),
             release_year: Some(2025),
+            ..Default::default()
         };
         let remix_explicit = TrackItem {
             id: "3".into(),
@@ -2051,6 +2441,7 @@ mod tests {
             file_ext: None,
             category: Some(classify_track_kind("Mangu (Slowed Remix)", "Remixer", Some(210_000), false)),
             release_year: Some(2025),
+            ..Default::default()
         };
 
         let ranked = rank_and_filter_tracks("Mangu", vec![remix, remix_explicit, original]);
@@ -2077,6 +2468,7 @@ mod tests {
             file_ext: None,
             category: Some(classify_track_kind("DJ Viral TikTok 2021", "OldDJ", Some(190_000), false)),
             release_year: Some(2021),
+            ..Default::default()
         };
         let long_2026 = TrackItem {
             id: "mix2026".into(),
@@ -2094,6 +2486,7 @@ mod tests {
             file_ext: None,
             category: Some(classify_track_kind("DJ TikTok Viral Remix 2026 Nonstop", "DJ Mix", Some(1_760_000), false)),
             release_year: Some(2026),
+            ..Default::default()
         };
         let ranked = rank_and_filter_tracks("dj tiktok 2026", vec![old_short, long_2026]);
         assert_eq!(ranked[0].id, "mix2026");

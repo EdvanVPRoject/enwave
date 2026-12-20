@@ -2,14 +2,16 @@ package com.enwave.music.ui.screens
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -23,29 +25,32 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DownloadDone
-import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.automirrored.rounded.TrendingUp
-import androidx.compose.material.icons.rounded.Whatshot
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,23 +58,22 @@ import androidx.compose.ui.unit.sp
 import com.enwave.music.R
 import com.enwave.music.model.CatalogDetail
 import com.enwave.music.model.PlayHistoryEntry
-import com.enwave.music.model.PlaybackState
 import com.enwave.music.model.TrackItem
 import com.enwave.music.ui.HomeUiState
 import com.enwave.music.ui.components.LocalCoverImage
-import com.enwave.music.ui.components.QualityBadgeChip
 import com.enwave.music.ui.components.TrackArtwork
 import com.enwave.music.ui.components.TrackRow
 import com.enwave.music.ui.theme.EnwaveColors
 import java.util.Calendar
 
-private data class QuickTile(
-    val title: String,
-    val icon: ImageVector,
-    val accent: Color,
-    val onClick: () -> Unit
+private val ONBOARDING_ARTISTS = listOf(
+    "Hindia", "Tulus", "Bernadya", "Fourtwnty", "Nadin Amizah", "Kunto Aji", "The Weeknd", "SZA"
+)
+private val ONBOARDING_GENRES = listOf(
+    "Pop Indonesia", "Indie & Folk", "Akustik Santai", "Lo-Fi & Chill", "Pop Global"
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     homeState: HomeUiState,
@@ -78,18 +82,20 @@ fun HomeScreen(
     history: List<PlayHistoryEntry>,
     favoriteIds: Set<String>,
     downloadedIds: Set<String>,
-    qualityBadge: String,
     desktopConnected: Boolean,
     onOpenSettings: () -> Unit,
     onRefresh: () -> Unit,
+    onPrimaryPlay: () -> Unit,
+    onSaveOnboarding: (List<String>, List<String>, Boolean) -> Unit,
+    onToggleOnboardingExpanded: (Boolean) -> Unit,
     onOpenCatalog: (String) -> Unit,
-    onOpenFavorites: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenHistory: () -> Unit,
     onPlayTrack: (TrackItem) -> Unit,
     onPlayCatalogTracks: (List<TrackItem>, Int) -> Unit,
     onToggleFavorite: (TrackItem) -> Unit,
-    onMoreTrack: (TrackItem) -> Unit
+    onMoreTrack: (TrackItem) -> Unit,
+    onAddToQueue: ((TrackItem) -> Unit)? = null
 ) {
     val greeting = remember {
         when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
@@ -100,39 +106,43 @@ fun HomeScreen(
         }
     }
 
-    val quickTiles = remember(onOpenCatalog, onOpenFavorites, onOpenDownloads, onOpenHistory) {
-        listOf(
-            QuickTile("Viral Indonesia", Icons.Rounded.Whatshot, EnwaveColors.Accent) { onOpenCatalog("viral-id") },
-            QuickTile("Viral Global", Icons.Rounded.Public, EnwaveColors.Cyan) { onOpenCatalog("viral-global") },
-            QuickTile("Trending TikTok & YT", Icons.AutoMirrored.Rounded.TrendingUp, EnwaveColors.Amber) { onOpenCatalog("viral-social") },
-            QuickTile("Lagu Disukai", Icons.Rounded.Favorite, EnwaveColors.Rose) { onOpenFavorites() },
-            QuickTile("Unduhan Offline", Icons.Rounded.DownloadDone, EnwaveColors.Emerald) { onOpenDownloads() },
-            QuickTile("Terakhir Diputar", Icons.Rounded.History, Color(0xFFA78BFA)) { onOpenHistory() }
-        )
+    val primary = homeState.primaryAction
+    val isReturningUser = history.isNotEmpty() || favoriteIds.isNotEmpty()
+    val showOnboardingBanner = homeState.onboardingExpanded ||
+        (!isReturningUser && !homeState.onboardingDismissed && homeState.onboardingArtists.isEmpty())
+
+    val readyCollections = remember(homeState) {
+        listOfNotNull(
+            homeState.viralId?.takeIf { it.tracks.isNotEmpty() },
+            homeState.viralGlobal?.takeIf { it.tracks.isNotEmpty() },
+            homeState.viralSocial?.takeIf { it.tracks.isNotEmpty() },
+            homeState.indieId?.takeIf { it.tracks.isNotEmpty() },
+            homeState.acousticChill?.takeIf { it.tracks.isNotEmpty() }
+        ).ifEmpty {
+            if (homeState.loading) {
+                listOf(
+                    CatalogDetail("viral-id", "Viral Indonesia", "Lagu populer di Indonesia", "cover_viral_id", emptyList()),
+                    CatalogDetail("viral-global", "Viral Global", "Tangga lagu internasional", "cover_viral_global", emptyList()),
+                    CatalogDetail("indie-id", "Indie Indonesia", "Fourtwnty, Hindia, Fiersa Besari", "cover_indie_id", emptyList())
+                )
+            } else emptyList()
+        }
     }
 
-    val collections = remember(homeState) {
-        listOfNotNull(
-            homeState.viralId ?: CatalogDetail("viral-id", "Viral Indonesia", "Lagu populer & viral di Indonesia", "cover_viral_id", emptyList()),
-            homeState.viralGlobal ?: CatalogDetail("viral-global", "Viral Global", "Tangga lagu internasional", "cover_viral_global", emptyList()),
-            homeState.viralSocial ?: CatalogDetail("viral-social", "Trending TikTok & YT", "Ramai di TikTok & media sosial", "cover_viral_social", emptyList()),
-            homeState.indieId ?: CatalogDetail("indie-id", "Indie Indonesia", "Fourtwnty, Hindia, Fiersa Besari", "cover_indie_id", emptyList()),
-            homeState.acousticChill ?: CatalogDetail("acoustic-chill", "Acoustic & Chill", "Akustik, jazz lembut & santai", "cover_viral_global", emptyList())
-        )
-    }
+    val recentTracks = homeState.recentlyPlayed.ifEmpty { history.take(10).map { it.track } }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(EnwaveColors.Background),
-        contentPadding = PaddingValues(bottom = 16.dp)
+        contentPadding = PaddingValues(bottom = 20.dp)
     ) {
-        // Header
+        // Minimal monochrome header — no repeated quality labels or empty counters
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -144,101 +154,159 @@ fun HomeScreen(
                         painter = painterResource(id = R.drawable.ic_enwave_brand),
                         contentDescription = "ENWave",
                         modifier = Modifier
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
                     )
-                    Spacer(Modifier.width(12.dp))
-                    Column {
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = greeting,
                             color = EnwaveColors.TextPrimary,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.ExtraBold
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(Modifier.height(3.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            QualityBadgeChip(label = "Audio: $qualityBadge", highlight = true)
-                            if (desktopConnected) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(EnwaveColors.Accent.copy(alpha = 0.16f))
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = "Desktop Aktif",
-                                        color = EnwaveColors.Emerald,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
+                        if (desktopConnected) {
+                            Text(
+                                text = "Desktop terhubung",
+                                color = EnwaveColors.TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
                         }
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onRefresh) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Muat Ulang", tint = EnwaveColors.TextSecondary)
+                    IconButton(
+                        onClick = { onToggleOnboardingExpanded(!homeState.onboardingExpanded) },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Tune,
+                            contentDescription = "Atur selera musik",
+                            tint = if (homeState.onboardingExpanded) EnwaveColors.TextPrimary else EnwaveColors.TextSecondary
+                        )
                     }
-                    IconButton(onClick = onOpenSettings) {
+                    IconButton(onClick = onRefresh, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Muat ulang", tint = EnwaveColors.TextSecondary)
+                    }
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(48.dp)) {
                         Icon(Icons.Rounded.Settings, contentDescription = "Pengaturan", tint = EnwaveColors.TextPrimary)
                     }
                 }
             }
         }
 
-        // 6 Seamless Home Quick Shortcut Tiles (2x3 grid)
+        // Single Primary Music Action (matte #101010 surface, 10dp radius, no gradient/glow)
         item {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = 16.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(EnwaveColors.Surface)
+                    .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                quickTiles.chunked(2).forEach { rowTiles ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (!primary.artworkUrl.isNullOrBlank()) {
+                        TrackArtwork(url = primary.artworkUrl, size = 56.dp, cornerRadius = 8.dp)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = primary.title,
+                            color = EnwaveColors.TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = primary.subtitle,
+                            color = EnwaveColors.TextSecondary,
+                            fontSize = 13.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Button(
+                        onClick = onPrimaryPlay,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics { contentDescription = primary.buttonLabel },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = EnwaveColors.Accent,
+                            contentColor = EnwaveColors.OnAccent
+                        )
                     ) {
-                        rowTiles.forEach { tile ->
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(56.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(EnwaveColors.SurfaceElevated)
-                                    .border(1.dp, EnwaveColors.Border, RoundedCornerShape(12.dp))
-                                    .clickable(onClick = tile.onClick)
-                                    .padding(horizontal = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(primary.buttonLabel, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+
+                if (primary.isResumeSession && primary.progressFraction != null) {
+                    LinearProgressIndicator(
+                        progress = { primary.progressFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                        color = EnwaveColors.TextPrimary,
+                        trackColor = EnwaveColors.SurfaceHigh
+                    )
+                }
+            }
+        }
+
+        // Offline / Failed state notice (only when offline and no catalogs available)
+        if (homeState.offlineError && !homeState.loading) {
+            item {
+                Spacer(Modifier.height(14.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(EnwaveColors.Surface)
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.CloudOff, contentDescription = null, tint = EnwaveColors.Amber, modifier = Modifier.size(18.dp))
+                        Text("Sedang offline", color = EnwaveColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    }
+                    Text(
+                        text = if (downloadedIds.isNotEmpty()) {
+                            "Tersedia ${downloadedIds.size} lagu unduhan di perangkat."
+                        } else {
+                            "Periksa sambungan internet lalu coba muat ulang."
+                        },
+                        color = EnwaveColors.TextSecondary,
+                        fontSize = 13.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = onRefresh,
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Text("Coba lagi", color = EnwaveColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (downloadedIds.isNotEmpty()) {
+                            Button(
+                                onClick = onOpenDownloads,
+                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = EnwaveColors.Accent, contentColor = EnwaveColors.OnAccent)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(RoundedCornerShape(9.dp))
-                                        .background(tile.accent.copy(alpha = 0.16f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = tile.icon,
-                                        contentDescription = null,
-                                        tint = tile.accent,
-                                        modifier = Modifier.size(19.dp)
-                                    )
-                                }
-                                Spacer(Modifier.width(10.dp))
-                                Text(
-                                    text = tile.title,
-                                    color = EnwaveColors.TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
-                                    lineHeight = 16.sp,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Text("Buka Unduhan", fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -246,37 +314,136 @@ fun HomeScreen(
             }
         }
 
-        // Recently Played Carousel
-        if (history.isNotEmpty()) {
+        // Compact onboarding strip — placed only when explicitly opened, OR compactly below first music row for new users
+        // so the first cover artwork stays immediately visible above the fold on 360dp!
+        if (homeState.onboardingExpanded) {
             item {
-                Spacer(Modifier.height(22.dp))
-                SectionHeader(title = "Terakhir Diputar", actionLabel = "Lihat Semua", onAction = onOpenHistory)
+                Spacer(Modifier.height(14.dp))
+                OnboardingPersonalizationCard(
+                    initialArtists = homeState.onboardingArtists,
+                    initialGenres = homeState.onboardingGenres,
+                    onSave = { artists, genres -> onSaveOnboarding(artists, genres, true) },
+                    onSkip = { onSaveOnboarding(homeState.onboardingArtists, homeState.onboardingGenres, true) }
+                )
+            }
+        }
+
+        // 1. Baru diputar (no duplicate "Lanjutkan Mendengar" heading!)
+        if (recentTracks.isNotEmpty()) {
+            item {
+                Spacer(Modifier.height(18.dp))
+                SectionHeader(title = "Baru diputar", actionLabel = "Semua", onAction = onOpenHistory)
+                TrackCarouselRow(
+                    tracks = recentTracks,
+                    currentTrackId = currentTrackId,
+                    onPlayTrack = onPlayTrack
+                )
+            }
+        }
+
+        // 2. Dibuat untuk kamu
+        if (homeState.forYouTracks.isNotEmpty()) {
+            item {
+                Spacer(Modifier.height(20.dp))
+                SectionHeader(title = "Dibuat untuk kamu")
+                TrackCarouselRow(
+                    tracks = homeState.forYouTracks,
+                    currentTrackId = currentTrackId,
+                    onPlayTrack = { tr ->
+                        val idx = homeState.forYouTracks.indexOfFirst { it.id == tr.id }.coerceAtLeast(0)
+                        onPlayCatalogTracks(homeState.forYouTracks, idx)
+                    }
+                )
+            }
+        }
+
+        // 3. Karena kamu mendengarkan [artis] OR Pilihanmu · [artis]
+        val spotlightTitle = homeState.artistSpotlightTitle
+        if (!spotlightTitle.isNullOrBlank() && homeState.artistSpotlightTracks.isNotEmpty()) {
+            item {
+                Spacer(Modifier.height(20.dp))
+                SectionHeader(title = spotlightTitle)
+                TrackCarouselRow(
+                    tracks = homeState.artistSpotlightTracks,
+                    currentTrackId = currentTrackId,
+                    onPlayTrack = { tr ->
+                        val idx = homeState.artistSpotlightTracks.indexOfFirst { it.id == tr.id }.coerceAtLeast(0)
+                        onPlayCatalogTracks(homeState.artistSpotlightTracks, idx)
+                    }
+                )
+            }
+        }
+
+        // 4. Temukan artis baru
+        if (homeState.discoverTracks.isNotEmpty()) {
+            item {
+                Spacer(Modifier.height(20.dp))
+                SectionHeader(title = "Temukan artis baru")
+                TrackCarouselRow(
+                    tracks = homeState.discoverTracks,
+                    currentTrackId = currentTrackId,
+                    onPlayTrack = { tr ->
+                        val idx = homeState.discoverTracks.indexOfFirst { it.id == tr.id }.coerceAtLeast(0)
+                        onPlayCatalogTracks(homeState.discoverTracks, idx)
+                    }
+                )
+            }
+        }
+
+        // 4b. Favorit lama (A4: disukai & terakhir diputar >= 30 hari lalu; tersembunyi jika kosong)
+        if (homeState.forgottenFavorites.isNotEmpty()) {
+            item {
+                Spacer(Modifier.height(20.dp))
+                SectionHeader(title = "Favorit lama")
+                TrackCarouselRow(
+                    tracks = homeState.forgottenFavorites,
+                    currentTrackId = currentTrackId,
+                    onPlayTrack = { tr ->
+                        val idx = homeState.forgottenFavorites.indexOfFirst { it.id == tr.id }.coerceAtLeast(0)
+                        onPlayCatalogTracks(homeState.forgottenFavorites, idx)
+                    }
+                )
+            }
+        }
+
+        // 5. Trending (collections — clean borderless covers with 10dp radius)
+        if (readyCollections.isNotEmpty()) {
+            item {
+                Spacer(Modifier.height(20.dp))
+                SectionHeader(title = "Trending")
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(history.take(10), key = { it.track.id }) { entry ->
-                        val t = entry.track
+                    items(readyCollections, key = { it.slug }) { col ->
                         Column(
                             modifier = Modifier
-                                .width(126.dp)
-                                .clickable { onPlayTrack(t) }
+                                .width(146.dp)
+                                .clickable { onOpenCatalog(col.slug) }
                         ) {
-                            TrackArtwork(url = t.artworkUrl, size = 126.dp, cornerRadius = 14.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(146.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(EnwaveColors.Surface)
+                            ) {
+                                LocalCoverImage(resName = col.localCoverResName, modifier = Modifier.fillMaxSize())
+                            }
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                text = t.title,
-                                color = if (currentTrackId == t.id) EnwaveColors.Emerald else EnwaveColors.TextPrimary,
-                                fontSize = 13.sp,
+                                text = col.title,
+                                color = EnwaveColors.TextPrimary,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = t.artist,
+                                text = col.subtitle,
                                 color = EnwaveColors.TextSecondary,
                                 fontSize = 12.sp,
-                                maxLines = 1,
+                                maxLines = 2,
+                                lineHeight = 16.sp,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -285,95 +452,37 @@ fun HomeScreen(
             }
         }
 
-        // Charts & Collections Carousel
-        item {
-            Spacer(Modifier.height(24.dp))
-            SectionHeader(title = "Tangga Lagu & Koleksi")
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                items(collections, key = { it.slug }) { col ->
-                    Column(
-                        modifier = Modifier
-                            .width(156.dp)
-                            .clickable { onOpenCatalog(col.slug) }
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(156.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .border(1.dp, EnwaveColors.Border, RoundedCornerShape(16.dp))
-                        ) {
-                            LocalCoverImage(resName = col.localCoverResName, modifier = Modifier.fillMaxSize())
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(
-                                        Brush.verticalGradient(
-                                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
-                                        )
-                                    )
-                            )
-                            if (col.tracks.isNotEmpty()) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomStart)
-                                        .padding(10.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(Color.Black.copy(alpha = 0.65f))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        "${col.tracks.size} lagu",
-                                        color = EnwaveColors.Emerald,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = col.title,
-                            color = EnwaveColors.TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = col.subtitle,
-                            color = EnwaveColors.TextSecondary,
-                            fontSize = 12.sp,
-                            maxLines = 2,
-                            lineHeight = 16.sp,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
+        // Compact onboarding card for brand-new users BELOW first visible music row (first cover stays visible on 360dp!)
+        if (showOnboardingBanner && !homeState.onboardingExpanded) {
+            item {
+                Spacer(Modifier.height(18.dp))
+                OnboardingPersonalizationCard(
+                    initialArtists = homeState.onboardingArtists,
+                    initialGenres = homeState.onboardingGenres,
+                    onSave = { artists, genres -> onSaveOnboarding(artists, genres, true) },
+                    onSkip = { onSaveOnboarding(emptyList(), emptyList(), true) }
+                )
             }
         }
 
-        // Featured Viral Indonesia Tracks Preview
         val viralTracks = homeState.viralId?.tracks.orEmpty()
-        if (homeState.loading && viralTracks.isEmpty()) {
+        if (homeState.loading && viralTracks.isEmpty() && homeState.forYouTracks.isEmpty()) {
             item {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 32.dp),
+                        .padding(vertical = 28.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(color = EnwaveColors.Accent, modifier = Modifier.size(28.dp))
+                    CircularProgressIndicator(color = EnwaveColors.Accent, modifier = Modifier.size(26.dp))
                 }
             }
         } else if (viralTracks.isNotEmpty()) {
             item {
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(18.dp))
                 SectionHeader(
                     title = "Populer di Indonesia",
-                    actionLabel = "Lihat Semua",
+                    actionLabel = "Semua",
                     onAction = { onOpenCatalog("viral-id") }
                 )
             }
@@ -386,19 +495,20 @@ fun HomeScreen(
                     isDownloaded = track.id in downloadedIds,
                     onClick = { onPlayCatalogTracks(viralTracks, idx) },
                     onFavoriteClick = { onToggleFavorite(track) },
-                    onMoreClick = { onMoreTrack(track) }
+                    onMoreClick = { onMoreTrack(track) },
+                    onSwipeToQueue = onAddToQueue?.let { cb -> { cb(track) } }
                 )
             }
         }
 
-        // Radio Live FLAC
+        // Radio Live (strictly separated from algorithmic sessions, hidden when empty)
         if (homeState.radioLive.isNotEmpty()) {
             item {
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(20.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -411,7 +521,7 @@ fun HomeScreen(
                     Text(
                         text = "Radio Live",
                         color = EnwaveColors.TextPrimary,
-                        fontSize = 18.sp,
+                        fontSize = 17.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -420,43 +530,182 @@ fun HomeScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .defaultMinSize(minHeight = 56.dp)
                         .clickable { onPlayTrack(st) }
-                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(46.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(EnwaveColors.SurfaceElevated),
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(EnwaveColors.Surface),
                         contentAlignment = Alignment.Center
                     ) {
                         if (!st.artworkUrl.isNullOrBlank()) {
-                            TrackArtwork(url = st.artworkUrl, size = 46.dp, cornerRadius = 10.dp)
+                            TrackArtwork(url = st.artworkUrl, size = 44.dp, cornerRadius = 8.dp)
                         } else {
-                            Icon(Icons.Rounded.Radio, contentDescription = null, tint = EnwaveColors.Emerald)
+                            Icon(Icons.Rounded.Radio, contentDescription = null, tint = EnwaveColors.TextPrimary)
                         }
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = st.title,
-                            color = if (currentTrackId == st.id) EnwaveColors.Emerald else EnwaveColors.TextPrimary,
+                            color = EnwaveColors.TextPrimary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${st.artist} · ${st.formatLabel}",
+                            text = st.artist,
                             color = EnwaveColors.TextSecondary,
                             fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    QualityBadgeChip(label = st.qualityBadgeLabel())
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackCarouselRow(
+    tracks: List<TrackItem>,
+    currentTrackId: String?,
+    onPlayTrack: (TrackItem) -> Unit
+) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        items(tracks, key = { it.id }) { t ->
+            Column(
+                modifier = Modifier
+                    .width(128.dp)
+                    .clickable { onPlayTrack(t) }
+            ) {
+                TrackArtwork(url = t.artworkUrl, size = 128.dp, cornerRadius = 10.dp)
+                Spacer(Modifier.height(7.dp))
+                Text(
+                    text = t.title,
+                    color = EnwaveColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = if (currentTrackId == t.id) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = t.artist,
+                    color = EnwaveColors.TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OnboardingPersonalizationCard(
+    initialArtists: List<String>,
+    initialGenres: List<String>,
+    onSave: (List<String>, List<String>) -> Unit,
+    onSkip: () -> Unit
+) {
+    var selectedArtists by remember(initialArtists) { mutableStateOf(initialArtists.toSet()) }
+    var selectedGenres by remember(initialGenres) { mutableStateOf(initialGenres.toSet()) }
+    val canSave = selectedArtists.isNotEmpty() || selectedGenres.isNotEmpty()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(EnwaveColors.Surface)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = "Pilih artis atau nuansa favorit",
+            color = EnwaveColors.TextPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ONBOARDING_ARTISTS.forEach { artist ->
+                val active = artist in selectedArtists
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 40.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (active) EnwaveColors.Accent else EnwaveColors.SurfaceHigh)
+                        .clickable {
+                            selectedArtists = if (active) selectedArtists - artist else selectedArtists + artist
+                        }
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = artist,
+                        color = if (active) EnwaveColors.OnAccent else EnwaveColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+            ONBOARDING_GENRES.forEach { genre ->
+                val active = genre in selectedGenres
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 40.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (active) EnwaveColors.Accent else EnwaveColors.SurfaceHigh)
+                        .clickable {
+                            selectedGenres = if (active) selectedGenres - genre else selectedGenres + genre
+                        }
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = genre,
+                        color = if (active) EnwaveColors.OnAccent else EnwaveColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedButton(
+                onClick = onSkip,
+                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
+            ) {
+                Text("Lewati", color = EnwaveColors.TextSecondary, fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+                onClick = { onSave(selectedArtists.toList(), selectedGenres.toList()) },
+                enabled = canSave,
+                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = EnwaveColors.Accent,
+                    contentColor = EnwaveColors.OnAccent,
+                    disabledContainerColor = EnwaveColors.SurfaceHigh,
+                    disabledContentColor = EnwaveColors.TextMuted
+                )
+            ) {
+                Text("Simpan", fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -471,26 +720,30 @@ private fun SectionHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = title,
             color = EnwaveColors.TextPrimary,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
         )
         if (actionLabel != null && onAction != null) {
             Text(
                 text = actionLabel,
-                color = EnwaveColors.Emerald,
+                color = EnwaveColors.TextSecondary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(onClick = onAction)
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .padding(horizontal = 8.dp, vertical = 12.dp)
             )
         }
     }

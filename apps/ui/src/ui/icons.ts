@@ -42,4 +42,8 @@ export const icons = {
   more: (s = 18) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`,
   disc: (s = 18) => svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/>', s),
   flame: (s = 18) => svg('<path d="M12 2c.5 4.2-3 6.2-3 10a5 5 0 0 0 10 0c0-3.2-2.2-5.2-3.5-7-.3 1.7-1.4 2.5-2.5 2.5 0-2-.2-3.8-1-5.5z"/>', s),
+  enwaveLogo: (s = 28) => `<svg width="${s}" height="${s}" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="0.75" y="0.75" width="30.5" height="30.5" rx="8.25" fill="#111114" stroke="#2E2E36" stroke-width="1.5"/><path d="M5.5 18.5C8 18.5 8.5 10.5 11.5 10.5C14.5 10.5 14 21.5 17 21.5C20 21.5 20.5 12 23 12C25 12 25.5 16.5 26.8 16.5" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  panelRight: (s = 17) => svg('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>', s),
+  refresh: (s = 14) => svg('<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>', s),
+  ban: (s = 17) => svg('<circle cx="12" cy="12" r="9"/><path d="m4.93 4.93 14.14 14.14"/>', s),
 };
